@@ -21,12 +21,9 @@ def make(build, compiler, goals, flags=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=["c11", "gnu11"], default="c11")
-    args = parser.parse_args()
+    parser.parse_args()
     toolchain = os.environ.get("MCC_TOOLCHAIN") or "gcc"
-    flags = "-std=" + args.mode
-    if args.mode == "c11":
-        flags += " -pedantic-errors"
+    flags = "-std=c11 -pedantic-errors"
 
     with TemporaryDirectory(prefix="mcc-bootstrap-") as directory:
         stage1, stage2, stage3 = [Path(directory) / f"stage{i}" for i in range(1, 4)]
@@ -47,7 +44,7 @@ def main():
 
         goals = ["check", "check-extended"]
         if (ROOT / "c-testsuite/tests/single-exec").is_dir():
-            goals += ["check-strict", "check-suite"]
+            goals += ["check-strict"]
         else:
             print("Upstream c-testsuite checkout absent. Running local tests.", flush=True)
         make(stage3, stage2 / "mcc", goals, flags)

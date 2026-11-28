@@ -1,6 +1,5 @@
 #include "compiler.h"
 #include "parser.h"
-#include "register.h"
 
 #include <inttypes.h>
 #include <limits.h>
@@ -12,7 +11,7 @@ const Target x86_64_linux = {
 };
 
 typedef enum { ABI_NONE, ABI_GP, ABI_SSE, ABI_SSE_UP, ABI_X87, ABI_X87_UP, ABI_COMPLEX_X87, ABI_MEMORY } AbiClass;
-typedef struct { AbiClass part[2]; unsigned gp, sse; bool memory, complex_bfloat; } Abi;
+typedef struct { AbiClass part[2]; unsigned gp, sse; bool memory; } Abi;
 
 static AbiClass merge_class(AbiClass a, AbiClass b)
 {
@@ -31,18 +30,8 @@ static AbiClass merge_class(AbiClass a, AbiClass b)
 
 static bool classify_parts(Type *t, size_t offset, Abi *abi)
 {
-    if (offset % abi_alignment(t) || offset + t->size > 16)
+    if (offset % t->align || offset + t->size > 16)
         return false;
-    if (t->kind == TY_VECTOR) {
-        bool float16_pair = narrow_float(t->base) && t->size == 4;
-        if (t->base->kind == TY_FLOAT && ((t->size < 8 && !float16_pair) || t->base->size == 16))
-            return false;
-        size_t part = offset / 8;
-        abi->part[part] = merge_class(abi->part[part], t->size < 8 && !float16_pair ? ABI_GP : ABI_SSE);
-        if (t->size == 16)
-            abi->part[part + 1] = merge_class(abi->part[part + 1], ABI_SSE_UP);
-        return true;
-    }
     if (t->kind == TY_COMPLEX) {
         return classify_parts(t->base, offset, abi) &&
                classify_parts(t->base, offset + t->base->size, abi);
@@ -68,10 +57,8 @@ static bool classify_parts(Type *t, size_t offset, Abi *abi)
         }
     } else if (t->kind != TY_VOID) {
         size_t part = offset / 8;
-        bool decimal = t->kind == TY_DECIMAL;
-        bool quad = binary128(&x86_64_linux, t) || (decimal && t->size == 16);
-        AbiClass kind = decimal ? ABI_SSE :
-                        t->kind != TY_FLOAT ? ABI_GP : t->size == 16 && !quad ? ABI_X87 : ABI_SSE;
+        bool quad = binary128(&x86_64_linux, t);
+        AbiClass kind = t->kind != TY_FLOAT ? ABI_GP : t->size == 16 && !quad ? ABI_X87 : ABI_SSE;
         abi->part[part] = merge_class(abi->part[part], kind);
         if (quad)
             abi->part[part + 1] = merge_class(abi->part[part + 1], ABI_SSE_UP);
@@ -83,18 +70,6 @@ static bool classify_parts(Type *t, size_t offset, Abi *abi)
     return true;
 }
 
-static bool single_bfloat_complex(Type *t)
-{
-    if (t->size != 4)
-        return false;
-    if (t->kind == TY_COMPLEX)
-        return t->base->bfloat;
-    if (t->kind == TY_ARRAY)
-        return t->length == 1 && single_bfloat_complex(t->base);
-    return aggregate(t) && t->members.len == 1 && !t->members.data[0].offset &&
-           single_bfloat_complex(t->members.data[0].type);
-}
-
 static Abi classify(Type *t)
 {
     if (t->variable_size)
@@ -102,9 +77,6 @@ static Abi classify(Type *t)
     if (t->kind == TY_COMPLEX && t->base->kind == TY_FLOAT && t->base->size == 16 &&
         !binary128(&x86_64_linux, t->base))
         return (Abi){.part = {ABI_COMPLEX_X87, ABI_NONE}};
-    /* GNU's complex BF mode transports each component in a separate XMM register. */
-    if (single_bfloat_complex(t))
-        return (Abi){.sse = 2, .complex_bfloat = true};
     Abi abi = {0};
     if (!classify_parts(t, 0, &abi) || abi.part[0] == ABI_MEMORY || abi.part[1] == ABI_MEMORY ||
         (abi.part[1] == ABI_X87_UP && abi.part[0] != ABI_X87))
@@ -124,13 +96,6 @@ enum { GP_COUNT = 6, SSE_COUNT = 8, GP_SAVE_SIZE = 8 * GP_COUNT,
 typedef struct { unsigned gp, sse, stack_alignment; size_t stack; } ArgumentState;
 typedef struct { Abi abi; unsigned gp, sse; size_t offset; bool stack; } Argument;
 
-static unsigned stack_alignment(Type *t)
-{
-    if (t->kind == TY_VECTOR && (t->size == 32 || t->size == 64))
-        return t->size;
-    return abi_alignment(t);
-}
-
 static Argument argument(ArgumentState *state, Type *t)
 {
     Abi abi = classify(t);
@@ -143,7 +108,7 @@ static Argument argument(ArgumentState *state, Type *t)
         state->sse += abi.sse;
     } else {
         a.stack = true;
-        unsigned alignment = stack_alignment(t);
+        unsigned alignment = t->align;
         if (alignment < 8)
             alignment = 8;
         a.offset = align_to(state->stack, alignment);
@@ -170,48 +135,10 @@ typedef struct {
     Symbol *function;
     FunctionIR *ir;
     size_t *offsets;
-    size_t register_spills[64];
-    uint64_t jump_registers;
-    bool stack_checkpoint_pin;
     unsigned function_id, next_label;
     size_t indirect_result, registers, scratch;
     ArgumentState named;
 } Emitter;
-
-static uint64_t abi_register_mask(const Reg *regs, unsigned gp, unsigned sse)
-{
-    uint64_t mask = ((UINT64_C(1) << sse) - 1) << 32;
-    for (unsigned i = 0; i < gp; i++)
-        mask |= UINT64_C(1) << regs[i].id;
-    return mask;
-}
-
-static void sync_registers(Emitter *e, uint64_t registers, bool reload)
-{
-    if (!registers)
-        return;
-    for (unsigned reg = 0; reg < 64; reg++) {
-        if (!(registers & (UINT64_C(1) << reg)))
-            continue;
-        size_t offset = e->register_spills[reg];
-        if (reg < 32) {
-            const char *name = x86_asm_register(reg, 8);
-            if (reload)
-                fprintf(e->out, "\tmovq -%zu(%%rbp), %%%s\n", offset, name);
-            else
-                fprintf(e->out, "\tmovq %%%s, -%zu(%%rbp)\n", name, offset);
-        } else if (reload) {
-            fprintf(e->out, "\tmovaps -%zu(%%rbp), %%xmm%u\n", offset, reg - 32);
-        } else {
-            fprintf(e->out, "\tmovaps %%xmm%u, -%zu(%%rbp)\n", reg - 32, offset);
-        }
-    }
-}
-
-static void sync_register_spills(Emitter *e, uint64_t skip, bool reload)
-{
-    sync_registers(e, e->context->global_register_spills & ~skip, reload);
-}
 
 static void number(FILE *out, uint64_t value, const char *reg)
 {
@@ -240,28 +167,6 @@ static void slot_address(Emitter *e, size_t id, const char *reg)
     align_address(e, reg, e->ir->slots.data[id - 1].alignment);
 }
 
-static const char *asm_simd_move(unsigned size)
-{
-    return size == 16 ? "movaps" : size <= 4 ? "movd" : "movq";
-}
-
-static void write_register_slot(Emitter *e, unsigned reg, size_t source, unsigned width)
-{
-    size_t spill = e->register_spills[reg];
-    FILE *out = e->out;
-    if (reg >= 32) {
-        fprintf(out, "\t%s -%zu(%%rbp), %%xmm%u\n",
-                asm_simd_move(width), e->offsets[source], spill ? 0 : reg - 32);
-        if (spill)
-            fprintf(out, "\tmovaps %%xmm0, -%zu(%%rbp)\n", spill);
-    } else if (spill) {
-        slot_load(e, source, "%rax");
-        fprintf(out, "\tmovq %%rax, -%zu(%%rbp)\n", spill);
-    } else {
-        fprintf(out, "\tmovq -%zu(%%rbp), %%%s\n", e->offsets[source], x86_asm_register(reg, 8));
-    }
-}
-
 static void slot_high_store(Emitter *e, size_t id, const char *reg)
 {
     fprintf(e->out, "\tmovq %s, -%zu(%%rbp)\n", reg, e->offsets[id] - 8);
@@ -274,7 +179,7 @@ static bool extended(Type *t)
 
 static bool wide_scalar(Type *t)
 {
-    return t->size == 16 && (t->kind == TY_FLOAT || t->kind == TY_DECIMAL || integer128(t));
+    return t->size == 16 && (t->kind == TY_FLOAT || integer128(t));
 }
 
 static char fp_suffix(Type *t)
@@ -392,11 +297,6 @@ static void sse_chunk(FILE *out, unsigned sse, const char *base, ptrdiff_t offse
 static void register_value(FILE *out, Type *t, Abi abi, const Reg *gp, unsigned sse,
                            const char *base, ptrdiff_t offset, bool load)
 {
-    if (abi.complex_bfloat) {
-        sse_chunk(out, sse, base, offset, 2, load);
-        sse_chunk(out, sse + 1, base, offset + 2, 2, load);
-        return;
-    }
     if (abi.part[1] == ABI_SSE_UP) {
         if (load)
             fprintf(out, "\tmovups %td(%s), %%xmm%u\n", offset, base, sse);
@@ -437,35 +337,16 @@ static void copy_bytes(FILE *out, size_t size)
     fputs("\trep movsb\n", out);
 }
 
-static void enclosing_frame(Emitter *e, Symbol *owner, const char *reg)
-{
-    fprintf(e->out, "\tmovq %%rbp, %s\n", reg);
-    for (Symbol *fn = e->function; fn != owner; fn = fn->owner)
-        fprintf(e->out, "\tmovq -%zu(%s), %s\n", fn->static_chain->frame_offset, reg, reg);
-}
-
 static void object_address(Emitter *e, Symbol *s)
 {
     FILE *out = e->out;
     if (s->local) {
-        if (s->owner == e->function) {
-            slot_address(e, s->slot, "%rax");
-        } else {
-            enclosing_frame(e, s->owner, "%rax");
-            fprintf(out, "\tleaq -%zu(%%rax), %%rax\n", s->frame_offset);
-            if (!s->type->variable_size)
-                align_address(e, "%rax", symbol_alignment(s));
-        }
+        slot_address(e, s->slot, "%rax");
     } else if (s->thread_local_storage) {
         /* The GNU TLSGD sequence also lets the linker relax executable-local TLS. */
-        sync_register_spills(e, abi_register_mask(argument_regs, 1, 0), true);
         fprintf(out, "\tdata16 leaq %s@tlsgd(%%rip), %%rdi\n", s->assembly);
-        if (e->context->no_plt)
-            fputs("\t.byte 0x66\n\trex64\n\tcall *__tls_get_addr@GOTPCREL(%rip)\n", out);
-        else
-            fputs("\t.value 0x6666\n\trex64\n\tcall __tls_get_addr@PLT\n", out);
-        sync_register_spills(e, 0, false);
-    } else if (s->internal && !s->weak_reference) {
+        fputs("\t.value 0x6666\n\trex64\n\tcall __tls_get_addr@PLT\n", out);
+    } else if (s->internal) {
         fprintf(out, "\tleaq %s(%%rip), %%rax\n", s->assembly);
     } else {
         fprintf(out, "\tmovq %s@GOTPCREL(%%rip), %%rax\n", s->assembly);
@@ -737,7 +618,7 @@ static void parameters(Emitter *e, Symbol *s)
     /* Stack copies use argument registers as scratch, so save register arguments first. */
     for (size_t i = 0; i < s->params.len; i++) {
         Symbol *p = s->params.data[i];
-        Type *type = p->type->variable_size ? &reference : parameter_abi_type(p->type);
+        Type *type = p->type->variable_size ? &reference : p->type;
         Argument a = argument(&state, type);
         if (!a.stack) {
             if (!p->type->variable_size && symbol_alignment(p) > 16) {
@@ -754,7 +635,7 @@ static void parameters(Emitter *e, Symbol *s)
     state = (ArgumentState){.gp = e->indirect_result ? 1u : 0u};
     for (size_t i = 0; i < s->params.len; i++) {
         Symbol *p = s->params.data[i];
-        Type *type = p->type->variable_size ? &reference : parameter_abi_type(p->type);
+        Type *type = p->type->variable_size ? &reference : p->type;
         Argument a = argument(&state, type);
         if (a.stack) {
             fprintf(out, "\tleaq %zu(%%rbp), %%rsi\n", a.offset + 16);
@@ -820,34 +701,20 @@ static void call_instruction(Emitter *e, Inst *in)
     }
     if (result.memory)
         slot_load(e, in->dest, "%rdi");
-    uint64_t occupied = abi_register_mask(argument_regs, state.gp, state.sse);
     Type *function_type = in->source_type;
     if (function_type && (!function_type->prototype || function_type->variadic)) {
         fprintf(out, "\tmovl $%u, %%eax\n", state.sse);
-        occupied |= UINT64_C(1); /* %al holds the variadic SSE count. */
-    }
-    if (in->b) {
-        slot_load(e, in->b, "%r10");
-        occupied |= UINT64_C(1) << 10;
-    } else if (in->symbol && in->symbol->owner) {
-        enclosing_frame(e, in->symbol->owner, "%r10");
-        occupied |= UINT64_C(1) << 10;
     }
     if (!in->symbol) {
         slot_load(e, in->a, "%r11");
-        occupied |= UINT64_C(1) << 11;
     }
-    sync_register_spills(e, occupied, true);
-    if (call_through_got(e->context, in->symbol)) {
-        fprintf(out, "\tcall *%s@GOTPCREL(%%rip)\n", in->symbol->assembly);
-    } else if (in->symbol) {
+    if (in->symbol) {
         Symbol *symbol = in->symbol;
         fprintf(out, "\tcall %s%s\n", symbol->assembly,
                 symbol_may_be_preempted(symbol) ? "@PLT" : "");
     } else {
         fputs("\tcall *%r11\n", out);
     }
-    sync_register_spills(e, 0, false);
     if (alignment > 16)
         fprintf(out, "\tmovq -%zu(%%rbp), %%rsp\n", e->scratch);
     else if (stack)
@@ -857,7 +724,7 @@ static void call_instruction(Emitter *e, Inst *in)
     if (address_value(in->type)) {
         slot_load(e, in->dest, "%r10");
         register_value(out, in->type, result, result_regs, 0, "%r10", 0, false);
-    } else if (in->type->kind == TY_FLOAT || in->type->kind == TY_DECIMAL || integer128(in->type)) {
+    } else if (in->type->kind == TY_FLOAT || integer128(in->type)) {
         register_value(out, in->type, result, result_regs, 0,
                        "%rbp", -(ptrdiff_t)e->offsets[in->dest], false);
     } else {
@@ -884,7 +751,7 @@ static void return_value(Emitter *e, Inst *in, Type *t)
         } else if (address_value(t)) {
             slot_load(e, in->a, "%r10");
             register_value(out, t, classify(t), result_regs, 0, "%r10", 0, true);
-        } else if (t->kind == TY_FLOAT || t->kind == TY_DECIMAL || integer128(t)) {
+        } else if (t->kind == TY_FLOAT || integer128(t)) {
             register_value(out, t, classify(t), result_regs, 0,
                            "%rbp", -(ptrdiff_t)e->offsets[in->a], true);
         } else {
@@ -942,11 +809,7 @@ static void va_arg_instruction(Emitter *e, Inst *in)
         if (abi.sse)
             fprintf(out, "\taddl $%u, 4(%%r10)\n", 16 * abi.sse);
         fputs("\tmovq 16(%r10), %rsi\n", out);
-        if (abi.complex_bfloat) {
-            slot_load(e, in->dest, "%rdi");
-            fputs("\tmovzwl (%rsi,%r9), %eax\n\tmovw %ax, (%rdi)\n"
-                  "\tmovzwl 16(%rsi,%r9), %eax\n\tmovw %ax, 2(%rdi)\n", out);
-        } else if (abi.part[1] == ABI_SSE_UP) {
+        if (abi.part[1] == ABI_SSE_UP) {
             fputs("\tleaq (%rsi,%r9), %rsi\n", out);
             read_vararg(e, in, "%rsi");
         } else if (address_value(t)) {
@@ -970,7 +833,7 @@ static void va_arg_instruction(Emitter *e, Inst *in)
                 e->function_id, label, e->function_id, label);
     }
     fputs("\tmovq 8(%r10), %rsi\n", out);
-    unsigned alignment = stack_alignment(t);
+    unsigned alignment = t->align;
     if (alignment > 8)
         fprintf(out, "\taddq $%u, %%rsi\n\tandq $-%u, %%rsi\n", alignment - 1, alignment);
     fprintf(out, "\tleaq %zu(%%rsi), %%rax\n\tmovq %%rax, 8(%%r10)\n", align_to(t->size, 8));
@@ -985,45 +848,10 @@ static void copy_extended(FILE *out, const char *source, const char *destination
             source, destination, source, destination);
 }
 
-static void stack_pin_checkpoint(Emitter *e, size_t pin, bool restoring)
-{
-    if (!pin)
-        return;
-    if (restoring) {
-        fputs("\tmovq (%rsp), %rdx\n", e->out);
-        slot_store(e, pin, "%rdx");
-    } else {
-        slot_load(e, pin, "%rdx");
-        fputs("\tmovq %rdx, (%rsp)\n", e->out);
-    }
-}
-
-static void setjmp_instruction(Emitter *e, Inst *in)
-{
-    FILE *out = e->out;
-    unsigned label = ++e->next_label;
-    slot_load(e, in->a, "%rax");
-    /* The GNU buffer starts with the frame pointer, continuation and stack pointer. */
-    fprintf(out, "\tleaq .Lsetjmp%u_%u(%%rip), %%rdx\n", e->function_id, label);
-    fputs("\tmovq %rbp, (%rax)\n\tmovq %rdx, 8(%rax)\n\tmovq %rsp, 16(%rax)\n", out);
-    stack_pin_checkpoint(e, in->b, false);
-    fprintf(out, "\txorl %%eax, %%eax\n\tjmp .Lsetjmp_done%u_%u\n.Lsetjmp%u_%u:\n",
-            e->function_id, label, e->function_id, label);
-    fputs("\t.byte 0xf3, 0x0f, 0x1e, 0xfa # endbr64\n", out);
-    sync_registers(e, e->jump_registers, true);
-    stack_pin_checkpoint(e, in->b, true);
-    fputs("\tmovl $1, %eax\n", out);
-    fprintf(out, ".Lsetjmp_done%u_%u:\n", e->function_id, label);
-    slot_store(e, in->dest, "%rax");
-}
-
 static void instruction(Emitter *e, Inst *in, Type *result)
 {
     FILE *out = e->out;
     switch (in->code) {
-    case I_FLOW_STATEMENT: case I_FALLTHROUGH: case I_CASE_BOUNDARY: case I_NOP:
-    case I_NONNULL_COMPARE: case I_NONNULL_WRITE:
-        break;
     case I_IMMEDIATE:
         number(out, in->immediate, "%rax");
         normalize(out, in->type);
@@ -1058,51 +886,6 @@ static void instruction(Emitter *e, Inst *in, Type *result)
         else
             slot_address(e, in->a, "%rax");
         slot_store(e, in->dest, "%rax");
-        break;
-    case I_SYSTEM_REGISTER:
-        if (in->op == SYSREG_THREAD_POINTER) {
-            fputs("\tmovq %fs:0, %rax\n", out);
-            slot_store(e, in->dest, "%rax");
-        } else if (in->a) {
-            fprintf(out, "\tldmxcsr -%zu(%%rbp)\n", e->offsets[in->a]);
-        } else {
-            size_t at = e->offsets[in->dest];
-            fprintf(out, "\tstmxcsr -%zu(%%rbp)\n\tmovl -%zu(%%rbp), %%eax\n", at, at);
-            slot_store(e, in->dest, "%rax");
-        }
-        break;
-    case I_FRAME:
-        enclosing_frame(e, in->symbol, "%rax");
-        slot_store(e, in->dest, "%rax");
-        break;
-    case I_FRAME_RETURN:
-        slot_load(e, in->a, "%rax");
-        fputs("\tmovq 8(%rax), %rax\n", out);
-        slot_store(e, in->dest, "%rax");
-        break;
-    case I_REGISTER_READ: {
-        unsigned reg = in->symbol->register_binding - 1;
-        size_t spill = e->register_spills[reg];
-        if (in->type->size == 16) {
-            fprintf(out, "\tmovaps -%zu(%%rbp), %%xmm0\n\tmovaps %%xmm0, -%zu(%%rbp)\n",
-                    spill, e->offsets[in->dest]);
-            break;
-        }
-        if (spill) {
-            fprintf(out, "\tmovq -%zu(%%rbp), %%rax\n", spill);
-            if (in->type->kind == TY_BOOL)
-                fputs("\tmovzbl %al, %eax\n", out);
-        } else if (in->type->kind == TY_BOOL) {
-            fprintf(out, "\tmovzbl %%%s, %%eax\n", x86_asm_register(reg, 1));
-        } else {
-            fprintf(out, "\tmovq %%%s, %%rax\n", x86_asm_register(reg, 8));
-        }
-        normalize(out, in->type);
-        slot_store(e, in->dest, "%rax");
-        break;
-    }
-    case I_REGISTER_WRITE:
-        write_register_slot(e, in->symbol->register_binding - 1, in->a, in->type->size);
         break;
     case I_LOAD:
         slot_load(e, in->a, "%r10");
@@ -1150,27 +933,8 @@ static void instruction(Emitter *e, Inst *in, Type *result)
         break;
     case I_LABEL:
         fprintf(out, ".L%u_%zu:\n", e->function_id, in->label);
-        if (in->symbol && in->symbol->label_address_taken)
-            fprintf(out, "%s:\n", in->symbol->assembly);
-        break;
-    case I_INDIRECT_JUMP:
-        slot_load(e, in->a, "%rax");
-        fputs("\tjmp *%rax\n", out);
         break;
     case I_TRAP: fputs("\tud2\n", out); break;
-    case I_SPECULATION_BARRIER: fputs("\tlfence\n", out); break;
-    case I_SETJMP: setjmp_instruction(e, in); break;
-    case I_LONGJMP:
-        slot_load(e, in->a, "%rax");
-        fputs("\tmovq 8(%rax), %rdx\n\tmovq (%rax), %rbp\n"
-              "\tmovq 16(%rax), %rsp\n\tjmp *%rdx\n", out);
-        break;
-    case I_PREFETCH: {
-        static const char *const locality[] = {"prefetchnta", "prefetcht2", "prefetcht1", "prefetcht0"};
-        slot_load(e, in->a, "%rax");
-        fprintf(out, "\t%s (%%rax)\n", locality[in->immediate]);
-        break;
-    }
     case I_JUMP:
         fprintf(out, "\tjmp .L%u_%zu\n", e->function_id, in->label);
         break;
@@ -1195,43 +959,19 @@ static void instruction(Emitter *e, Inst *in, Type *result)
     case I_BITLOAD: bit_load(e, in); break;
     case I_BITSTORE: bit_store(e, in); break;
     case I_STACK_SAVE:
-        stack_pin_checkpoint(e, in->b, false);
         slot_store(e, in->dest, "%rsp");
         break;
     case I_STACK_ALLOC: {
         slot_load(e, in->a, "%rax");
         unsigned align = in->immediate > 16 ? (unsigned)in->immediate : 16;
         fprintf(out, "\tmovq %%rsp, %%rcx\n\tsubq %%rax, %%rcx\n\tandq $-%u, %%rcx\n\tmovq %%rcx, %%rsp\n", align);
-        /* Leave a word at each restorable stack position for the saved alloca pin. */
-        if (e->stack_checkpoint_pin)
-            fputs("\tsubq $16, %rsp\n", out);
         slot_store(e, in->dest, "%rcx");
         break;
     }
     case I_STACK_RESTORE:
         slot_load(e, in->a, "%rsp");
-        stack_pin_checkpoint(e, in->b, true);
         break;
     }
-}
-
-static size_t maximum_outgoing_stack(const FunctionIR *ir)
-{
-    size_t maximum = 0;
-    for (size_t i = 0; i < ir->instructions.len; i++) {
-        const Inst *in = &ir->instructions.data[i];
-        if (in->code != I_CALL)
-            continue;
-        Abi result = classify(in->type);
-        ArgumentState state = {.gp = result.memory ? 1u : 0u};
-        for (size_t j = 0; j < in->args.len; j++)
-            argument(&state, in->arg_types.data[j]);
-        unsigned alignment = state.stack_alignment > 16 ? state.stack_alignment : 16;
-        size_t outgoing = align_to(state.stack, alignment) + alignment - 16 + 8;
-        if (outgoing > maximum)
-            maximum = outgoing;
-    }
-    return maximum;
 }
 
 static void emit_function(Context *c, FILE *out, Symbol *s, unsigned id)
@@ -1241,49 +981,29 @@ static void emit_function(Context *c, FILE *out, Symbol *s, unsigned id)
         return;
     Emitter e = {.context = c, .out = out, .function = s, .ir = &ir, .function_id = id};
     e.offsets = alloc(c, (ir.slots.len + 1) * sizeof *e.offsets);
-    if (s->has_builtin_setjmp)
-        e.jump_registers = asm_call_saved_registers(c) & ~c->global_registers;
-    e.stack_checkpoint_pin = has_stack_checkpoints(s) && s->has_stack_alloca;
-    uint64_t saved_registers = c->global_register_spills | e.jump_registers;
-    size_t frame = asm_register_spill_layout(saved_registers, e.register_spills);
+    size_t frame = 0;
     for (size_t i = 0; i < ir.slots.len; i++)
         e.offsets[i + 1] = layout_frame_slot(&frame, ir.slots.data[i]);
-    for (size_t i = 0; i < s->locals.len; i++)
-        s->locals.data[i]->frame_offset = e.offsets[s->locals.data[i]->slot];
     e.scratch = frame = align_to(frame, 8) + 8;
     Type *result = s->type->base;
     if (classify(result).memory)
         e.indirect_result = frame += 8;
     if (s->type->variadic)
         e.registers = frame = align_to(frame, 16) + REGISTER_SAVE_SIZE;
-    if (e.stack_checkpoint_pin)
-        frame += 16;
     frame = align_to(frame, 16);
     if (frame > INT32_MAX) {
         error(c, s->loc, "x86-64 stack frame is too large");
         return;
     }
 
-    check_frame_size(c, s, frame);
-    if (!c->failed && !c->syntax_only && (c->stack_usage_report ||
-        warning_enabled(c, WARNING_STACK_USAGE, s->function_end_loc))) {
-        size_t outgoing = maximum_outgoing_stack(&ir);
-        check_stack_usage(c, &ir, frame, outgoing, outgoing > 8);
-    }
     if (c->failed)
         return;
-    emit_function_entry(c, out, s, id);
+    emit_function_entry(c, out, s);
     fprintf(out, "\tpushq %%rbp\n\tmovq %%rsp, %%rbp\n\tsubq $%zu, %%rsp\n", frame);
-    sync_registers(&e, saved_registers, false);
-    if (s->static_chain)
-        slot_store(&e, s->static_chain->slot, "%r10");
     parameters(&e, s);
     for (size_t i = 0; i < ir.instructions.len && !c->failed; i++)
         instruction(&e, &ir.instructions.data[i], result);
     fprintf(out, ".Lreturn%u:\n", id);
-    Abi result_abi = classify(result);
-    sync_register_spills(&e, abi_register_mask(result_regs, result_abi.memory ? 1 : result_abi.gp,
-                                              result_abi.sse), true);
     fprintf(out, "\tleave\n\tret\n\t.size %s, .-%s\n", s->assembly, s->assembly);
 }
 
@@ -1291,15 +1011,11 @@ bool emit_x86_64(Context *c, FILE *out)
 {
     for (size_t i = 0; i < c->globals.len && !c->failed; i++) {
         Symbol *s = c->globals.data[i];
-        emit_symbol_linkage(out, s);
-        if (s->alias)
-            continue;
         if (s->type->kind == TY_FUNC && s->body)
             emit_function(c, out, s, (unsigned)i);
-        else if (s->type->kind != TY_FUNC && !global_register(s) && (s->defined || s->tentative))
+        else if (s->type->kind != TY_FUNC && (s->defined || s->tentative))
             emit_static_data(c, out, s);
     }
-    emit_lifecycle_functions(c, out);
     fputs("\t.section .rodata\n\t.p2align 3\n"
           ".Ltwo63:\n\t.quad 0x43e0000000000000\n"
           ".Ltwo64:\n\t.quad 0x43f0000000000000\n"

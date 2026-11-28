@@ -3,26 +3,17 @@
 
 #include "int128_math.h"
 
-/* The formats use their payload width in bytes, with a separate ID for bfloat16. */
-enum { FP_BINARY16 = 2, FP_BFLOAT16 = 3 };
 enum { FP_NEAREST, FP_UPWARD, FP_DOWNWARD, FP_TOWARD_ZERO };
 enum { FP_INVALID = 1, FP_OVERFLOW = 4, FP_UNDERFLOW = 8, FP_INEXACT = 16 };
 
-static inline unsigned wide_fp_bytes(unsigned format)
-{
-    return format == FP_BFLOAT16 ? 2 : format;
-}
-
 static inline unsigned wide_fp_precision(unsigned format)
 {
-    return format == FP_BINARY16 ? 11 : format == FP_BFLOAT16 ? 8 :
-           format == 4 ? 24 : format == 8 ? 53 : format == 10 ? 64 : 113;
+    return format == 4 ? 24 : format == 8 ? 53 : format == 10 ? 64 : 113;
 }
 
 static inline unsigned wide_fp_bias(unsigned format)
 {
-    return format == FP_BINARY16 ? 15 : format == FP_BFLOAT16 || format == 4 ? 127 :
-           format == 8 ? 1023 : 16383;
+    return format == 4 ? 127 : format == 8 ? 1023 : 16383;
 }
 
 static inline Integer128 round_wide_float_bits(Integer128 integer, unsigned format, bool uns,
@@ -64,7 +55,7 @@ static inline Integer128 round_wide_float_bits(Integer128 integer, unsigned form
     if (format == 16)
         return (Integer128){significand.lo, significand.hi | (biased << 48) |
                                           ((uint64_t)negative << 63)};
-    unsigned sign_bit = wide_fp_bytes(format) * 8 - 1;
+    unsigned sign_bit = format * 8 - 1;
     if (exponent > bias) {
         *flags |= FP_OVERFLOW | FP_INEXACT;
         uint64_t infinity = (uint64_t)(2 * bias + 1) << fraction;

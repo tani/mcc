@@ -41,12 +41,18 @@ void __mcc_complex_binary(void *output, const void *left, const void *right,
     real_type _Complex __mul##mode##3(real_type ar, real_type ai, real_type br, real_type bi) \
     {                                                                                   \
         ComplexNumber result = complex_product((ComplexNumber){ar, ai}, (ComplexNumber){br, bi}); \
-        return __builtin_complex((real_type)result.real, (real_type)result.imaginary);    \
+        real_type parts[2] = {(real_type)result.real, (real_type)result.imaginary};       \
+        real_type _Complex value;                                                       \
+        memcpy(&value, parts, sizeof value);                                             \
+        return value;                                                                   \
     }                                                                                   \
     real_type _Complex __div##mode##3(real_type ar, real_type ai, real_type br, real_type bi) \
     {                                                                                   \
         ComplexNumber result = complex_quotient((ComplexNumber){ar, ai}, (ComplexNumber){br, bi}); \
-        return __builtin_complex((real_type)result.real, (real_type)result.imaginary);    \
+        real_type parts[2] = {(real_type)result.real, (real_type)result.imaginary};       \
+        real_type _Complex value;                                                       \
+        memcpy(&value, parts, sizeof value);                                             \
+        return value;                                                                   \
     }
 
 COMPLEX_ABI(sc, float)

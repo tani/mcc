@@ -4,7 +4,11 @@
 
 /* Keep arithmetic in the integer representation and use the native TF calling convention. */
 typedef Integer128 Wide;
-typedef float QuadValue __attribute__((mode(TF)));
+#ifdef __MCC__
+typedef __mcc_float128 QuadValue;
+#else
+__extension__ typedef _Float128 QuadValue;
+#endif
 #define QUAD_ABI(name) __ ## name
 
 QuadValue QUAD_ABI(addtf3)(QuadValue, QuadValue);

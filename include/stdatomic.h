@@ -16,12 +16,12 @@
 #define ATOMIC_POINTER_LOCK_FREE 2
 
 typedef enum {
-    memory_order_relaxed = __ATOMIC_RELAXED,
-    memory_order_consume = __ATOMIC_CONSUME,
-    memory_order_acquire = __ATOMIC_ACQUIRE,
-    memory_order_release = __ATOMIC_RELEASE,
-    memory_order_acq_rel = __ATOMIC_ACQ_REL,
-    memory_order_seq_cst = __ATOMIC_SEQ_CST
+    memory_order_relaxed = 0,
+    memory_order_consume = 1,
+    memory_order_acquire = 2,
+    memory_order_release = 3,
+    memory_order_acq_rel = 4,
+    memory_order_seq_cst = 5
 } memory_order;
 
 typedef _Atomic(_Bool) atomic_bool;
@@ -69,8 +69,8 @@ typedef struct { _Atomic(_Bool) __value; } atomic_flag;
 #define atomic_init(object, value) atomic_store_explicit((object), (value), memory_order_relaxed)
 #define kill_dependency(value) (value)
 
-#define atomic_thread_fence(order) __atomic_thread_fence(order)
-#define atomic_signal_fence(order) __atomic_signal_fence(order)
+#define atomic_thread_fence(order) __mcc_atomic_thread_fence(order)
+#define atomic_signal_fence(order) __mcc_atomic_signal_fence(order)
 #define atomic_is_lock_free(object) __mcc_atomic_object_lock_free(object)
 
 #define atomic_load_explicit(object, order) __mcc_atomic_value_load((object), (order))
@@ -102,8 +102,8 @@ typedef struct { _Atomic(_Bool) __value; } atomic_flag;
 #define atomic_fetch_or(object, value) atomic_fetch_or_explicit((object), (value), memory_order_seq_cst)
 #define atomic_fetch_xor(object, value) atomic_fetch_xor_explicit((object), (value), memory_order_seq_cst)
 
-#define atomic_flag_test_and_set_explicit(object, order) __atomic_test_and_set(&(object)->__value, (order))
-#define atomic_flag_clear_explicit(object, order) __atomic_clear(&(object)->__value, (order))
+#define atomic_flag_test_and_set_explicit(object, order) __mcc_atomic_value_exchange(&(object)->__value, 1, (order))
+#define atomic_flag_clear_explicit(object, order) __mcc_atomic_value_store(&(object)->__value, 0, (order))
 #define atomic_flag_test_and_set(object) atomic_flag_test_and_set_explicit((object), memory_order_seq_cst)
 #define atomic_flag_clear(object) atomic_flag_clear_explicit((object), memory_order_seq_cst)
 

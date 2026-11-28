@@ -13,7 +13,7 @@ printf '#include <stdio.h>\nint main(void) { puts("hello from mcc"); }\n' |
 ./hello
 ```
 
-`build/mcc` defaults to `-std=c11`. Select `-std=gnu11` for the supported GNU extensions. C input can come from a `.c` or `.i` file or from stdin (`-`). Use `-o FILE` to name the output.
+`build/mcc` defaults to `-std=c11`. C input can come from a `.c` or `.i` file or from stdin (`-`). Use `-o FILE` to name the output.
 
 | Option | Result |
 | --- | --- |
@@ -25,13 +25,13 @@ printf '#include <stdio.h>\nint main(void) { puts("hello from mcc"); }\n' |
 
 Executables are position-independent (PIE) by default. Use `-no-pie`, `-static`, or `-shared` to select a different output. Use `-L` and `-l` for library search paths and names, `-lm` for the math library, and `-pthread` to link pthreads. Pass linker options such as `-Wl,-rpath,/path/to/lib` through the driver.
 
+Link with `-lm` when using the classification or comparison macros in `<math.h>`.
+
 ### Targets and system files
 
 `mcc`, `mas`, and `mld` default to the architecture they were built for. Select `--target=x86_64-linux-gnu` or `--target=aarch64-linux-gnu` to build for either architecture. `mcc` uses the target's glibc headers. Both `mcc` and `mld` link with the target's glibc startup objects and libraries.
 
-Use `-isystem DIR` to add a system header search directory or `-idirafter DIR`
-to search a directory after the standard headers. `-Wsystem-headers` enables
-warnings from system headers.
+Use `-isystem DIR` to add a system header search directory.
 
 | Environment variable | Purpose |
 | --- | --- |
@@ -72,15 +72,14 @@ make check-bootstrap
 
 `check` exercises the driver, preprocessor, native code generation, interoperability with GCC, and the mcc–mas–mld pipeline. `check-extended` compares C11 pointer constraints and execution tests with glibc GCC. It checks required diagnostics, result types, and generated code. `check-bootstrap` builds mcc with GCC, rebuilds it twice in strict C11 mode, compares the self-hosted binaries byte for byte, and runs the tests with the final compiler. Both targets use temporary build or test directories and exit nonzero on failure.
 
-`check-strict` and `check-suite` run the upstream cases in strict C11 and GNU11 mode, respectively. Clone the suite from the repository root before running either target.
+`check-strict` runs the upstream cases in strict C11 mode. Clone the suite from the repository root before running it.
 
 ```sh
 git clone https://github.com/c-testsuite/c-testsuite.git c-testsuite
 make check-strict
-make check-suite
 ```
 
-The pinned glibc GCC reference passes 212 cases with `-std=c11 -pedantic-errors` and 220 with `-std=gnu11`.
+The strict suite excludes cases that depend on nonstandard extensions; it currently runs 211 cases with `-std=c11 -pedantic-errors`.
 
 ### GCC safety checks
 
@@ -94,7 +93,7 @@ Run `make check-gcc` with the pinned GCC 16 from the default development shell o
 | `address` | Native GCC build with ASan, LeakSanitizer, UBSan, and invalid pointer-pair checks. |
 | `thread` and `hwaddress` | Separate ThreadSanitizer and HWAddressSanitizer builds. |
 
-All profiles use the same native GCC and glibc toolchain. The runtime profiles run the smoke and extended tests and both upstream suites when the checkout is present. Kernel-only instrumentation and options that require an MTE-capable host or a ShadowCallStack runtime are outside this setup.
+All profiles use the same native GCC and glibc toolchain. The runtime profiles run the smoke and extended tests and the strict C11 upstream suite when the checkout is present. Kernel-only instrumentation and options that require an MTE-capable host or a ShadowCallStack runtime are outside this setup.
 
 ## Source layout
 
@@ -106,6 +105,6 @@ All profiles use the same native GCC and glibc toolchain. The runtime profiles r
 
 ## Compatibility
 
-The implementation covers integer and floating-point expressions, pointers, declarators, aggregates, aggregate calls and returns, scalar and aggregate variadic arguments, thread-local objects, generic selections, and one-dimensional automatic variable-length arrays. GNU support includes statement expressions, omitted conditional operands, case ranges, several preprocessor extensions, and selected attributes.
+The implementation covers integer and floating-point expressions, pointers, declarators, aggregates, aggregate calls and returns, scalar and aggregate variadic arguments, thread-local objects, generic selections, and variable-length arrays. GNU C attributes and preprocessing extensions are unsupported.
 
-Full ISO C11 and GCC extension conformance are still in progress. Outstanding areas include broader variably modified types, additional numeric types, and AArch64 intrinsics. Inline assembly, OpenMP, and OpenACC are outside the project scope. The [GNU extension index](docs/extensions.md) tracks current support and its limitations.
+Full ISO C11 conformance is still in progress. GNU C extensions are being removed; inline assembly, OpenMP, and OpenACC are outside the project scope. The [extension inventory](docs/extensions.md) tracks remaining compatibility code and limitations.

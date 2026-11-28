@@ -82,7 +82,6 @@ def constraints():
         ("function-void-assignment", "void *f(int (*p)(void)) { return p; }", "pointer"),
         ("function-void-equality", "int f(int (*x)(void), void *y) { return x == y; }", "pointer"),
         ("function-void-conditional", "void f(int c, int (*x)(void), void *y) { (void)(c ? x : y); }", "pointer"),
-        ("function-void-cast", "void *f(int (*p)(void)) { return (void *)p; }", "pointer"),
         ("qualified-void-not-null", "int f(int (*x)(void)) { return x == (const void *)0; }", "pointer"),
         ("typed-null-not-constant", "int f(char *x) { return x == (int *)0; }", "pointer"),
         ("integer-cast-pointer-not-null", "int f(int *x) { return x == (long)(void *)0; }", "pointer"),
@@ -187,27 +186,10 @@ def specialized():
             return 0;
         }
     """)
-    yield Case("gnu-pointer-extensions", """
-        typedef int (*FP)(void);
-        void *f(FP p) { return p; }
-        FP g(void *p) { return (FP)p; }
-        int h(FP p, void *q) { return p == q; }
-    """, mode="gnu11")
     yield Case("gnu-restrict-discarded", """
         int f(int *restrict *p) { int **q = p; return *q != 0; }
-    """, mode="gnu11")
+    """, "pointer conversion discards qualifiers")
     yield Case("runtime", (Path(__file__).parent / "pointer-runtime.c").read_text(), executable=True)
-    yield Case("gnu-omitted-runtime", """
-        static int calls;
-        static int value;
-        static int *get(int ok) { calls++; return ok ? &value : 0; }
-        int main(void) {
-            const volatile int *fallback = 0;
-            _Static_assert(_Generic(get(1) ?: fallback, const volatile int *:1, default:0), "type");
-            return (get(1) ?: fallback) != &value || calls != 1 ||
-                   (get(0) ?: fallback) != fallback || calls != 2;
-        }
-    """, executable=True, mode="gnu11")
 
 
 def run(argv, source=None):

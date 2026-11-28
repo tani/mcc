@@ -11,7 +11,7 @@ typedef struct {
     long long __mcc_ll;
     long double __mcc_ld;
 } max_align_t;
-#define offsetof(type, member) __builtin_offsetof(type, member)
+#define offsetof(type, member) __mcc_offsetof(type, member)
 #endif
 #endif
 

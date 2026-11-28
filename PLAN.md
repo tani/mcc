@@ -1,25 +1,10 @@
-# 再開計画
+# 計画と実施結果
 
-## 前提
+C11 の既存機能を維持し、GNU C 拡張とそのためだけの実装を削除する。GCC のソースコードは参照しない。GNU 拡張との互換性は求めず、専用の拒否機構は追加しない。
 
-作業はユーザー指示により一時停止中。再開時は `PROGRESS.md`、`docs/extensions.md`、実際の Git 状態とテスト結果を確認する。対象は GNU C11 拡張全体で、OpenMP・OpenACC・インラインアセンブリは除外する。GCC のソースコードは読まず、公開仕様と GCC 実行結果で比較する。
+1. 構文、プリプロセッサー、属性・pragma、builtin、オプションを監査し、GNU C 拡張の実装を削除した。C23 以降の標準機能は対応する言語モードに残した。
+2. 拡張専用の解析、メタデータ、ランタイム、テストを削除し、C11 の可変引数・アトミック・複素数と対象 ABI が共有する処理を整理した。GNU 拡張テストの入口も削除した。
+3. 標準ヘッダー、アトミック、VLA、複素数、配置、x86-64 と AArch64 の動作を検証した。互換性を必要とする外部ヘッダーや ABI は対応範囲外とし、`docs/extensions.md` に記録した。
+4. 残存する GNU 関連箇所を監査した。ホストコンパイラーによる診断と glibc の ELF ABI に必要な表現は維持し、GNU C の構文・属性・builtin と区別した。システムヘッダーだけ標準モードの制約を緩める特例も削除した。基本・厳格 C11・拡張テスト、GCC 全プロファイル、stage 2 / 3 の一致を確認した。
 
-## 優先順
-
-1. 中断直前の `-Wclobbered` を監査する。通常／`-Wextra`／`-Wclobbered`／`-Wno-clobbered`／`-Werror=clobbered` と診断 pragma、`setjmp`・`__builtin_setjmp`・`returns_twice`・`vfork`、volatile、分岐・ループ・到達不能コードを対象に GCC と比較し、自動回帰テストを追加する。誤検出と見逃しを修正する。
-2. アトミックの相互運用を設計・検証する。特に非ロックフリー操作で、異なるランタイム、共有ライブラリー、静的実行ファイル間の同期方法を明確にし、依存関係と ABI を確認する。単体実行の成功だけで完了としない。
-3. オブジェクトサイズと `access` 解析で、ポインターのエスケープ、別名、複雑な分岐・ループ、異なるオブジェクトへの代入の精度と安全性を改善する。`__builtin_clear_padding` と既存アトミックの残りの仕様・診断も監査する。
-4. GCC 公開マニュアルを基に対象の属性、builtin、pragma、警告・オプションを体系的に棚卸しし、未対応を実装する。`malloc`、`pure`、`const`、`unused`、フォーマット診断、`-Wattribute-alias` レベル 2 を含める。既知の未対応を `docs/extensions.md` に反映する。
-5. 各変更を対象別に検証し、最後に全テスト、両ターゲット、stage 2 / stage 3 のビルド・検証を実行する。GCC との比較やセルフホストだけで全機能の網羅性を推定しない。
-
-## 主な確認コマンド
-
-```sh
-nix develop --offline --no-write-lock-file path:. --command make -j4
-nix develop --offline --no-write-lock-file path:. --command make check
-nix develop --offline --no-write-lock-file path:. --command make check-gnu-extensions
-nix develop --offline --no-write-lock-file path:. --command make check-suite check-strict check-extended
-nix develop --offline --no-write-lock-file path:. --command make check-bootstrap
-```
-
-ターゲットを指定した GNU 拡張テストの実行方法は `docs/extensions.md` と `tests/check_gnu_extensions.py --help` を確認する。stage 2 / stage 3 の具体的な手順は現在の Makefile・ブートストラップスクリプトを確認して実行する。
+C11 の完全準拠は別途未完了。既存の識別子リスト形式の関数定義など、既知の制約は `docs/extensions.md` と `PROGRESS.md` に記録する。

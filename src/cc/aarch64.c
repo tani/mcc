@@ -1,6 +1,5 @@
 #include "compiler.h"
 #include "parser.h"
-#include "register.h"
 
 const Target aarch64_linux = {
     .arch = "aarch64", .display_name = "AArch64", .emit = emit_aarch64,
@@ -14,9 +13,6 @@ typedef struct {
     FILE *out;
     FunctionIR *ir;
     size_t *offsets;
-    size_t register_spills[64];
-    uint64_t jump_registers;
-    bool stack_checkpoint_pin;
     size_t varargs_gp, varargs_fp;
     size_t indirect_return;
     unsigned named_gp, named_fp;
@@ -61,50 +57,9 @@ static void slot_address(Emitter *e, unsigned reg, size_t slot)
     align_address(e, reg, e->ir->slots.data[slot - 1].alignment);
 }
 
-static uint64_t argument_register_mask(unsigned gp, unsigned fp)
+static void quad_call(Emitter *e, const char *name)
 {
-    return ((UINT64_C(1) << gp) - 1) | (((UINT64_C(1) << fp) - 1) << 32);
-}
-
-static void sync_registers(Emitter *e, uint64_t registers, bool reload)
-{
-    if (!registers)
-        return;
-    const char *op = reload ? "ldr" : "str";
-    /* Capture x14 before using it to address SIMD slots, and reload it afterward. */
-    for (unsigned i = 0; i < 64; i++) {
-        unsigned reg = reload ? 63 - i : i;
-        if (!(registers & (UINT64_C(1) << reg)))
-            continue;
-        size_t offset = e->register_spills[reg];
-        if (reg < 32) {
-            fprintf(e->out, "\t%s x%u, [x29, #-%zu]\n", op, reg, offset);
-        } else {
-            frame_address(e, 14, offset);
-            fprintf(e->out, "\t%s q%u, [x14]\n", op, reg - 32);
-        }
-    }
-}
-
-static void sync_register_spills(Emitter *e, uint64_t skip, bool reload)
-{
-    sync_registers(e, e->context->global_register_spills & ~skip, reload);
-}
-
-static void quad_call(Emitter *e, const char *name, unsigned gp, unsigned fp)
-{
-    sync_register_spills(e, argument_register_mask(gp, fp), true);
     fprintf(e->out, "\tbl %s\n", name);
-    sync_register_spills(e, 0, false);
-}
-
-static void enclosing_frame(Emitter *e, Symbol *owner, unsigned reg)
-{
-    fprintf(e->out, "\tmov x%u, x29\n", reg);
-    for (Symbol *fn = e->ir->function; fn != owner; fn = fn->owner) {
-        frame_offset(e, reg, reg, fn->static_chain->frame_offset);
-        fprintf(e->out, "\tldr x%u, [x%u]\n", reg, reg);
-    }
 }
 
 static void slot_load(Emitter *e, unsigned reg, size_t slot)
@@ -127,7 +82,7 @@ static void slot_pair(Emitter *e, unsigned low, unsigned high, size_t slot, bool
 
 static char fp_size(unsigned size)
 {
-    return size < 4 ? 'h' : size == 4 ? 's' : size == 8 ? 'd' : 'q';
+    return size == 4 ? 's' : size == 8 ? 'd' : 'q';
 }
 
 static char fp_width(Type *t)
@@ -137,7 +92,7 @@ static char fp_width(Type *t)
 
 static bool quad(Type *t)
 {
-    return (t->kind == TY_FLOAT || t->kind == TY_DECIMAL) && t->size == 16;
+    return (t->kind == TY_FLOAT) && t->size == 16;
 }
 
 static void fp_load(Emitter *e, unsigned reg, size_t id)
@@ -152,22 +107,6 @@ static void fp_store(Emitter *e, unsigned reg, size_t id)
     Type *t = e->ir->slots.data[id - 1].type;
     frame_address(e, 14, e->offsets[id]);
     fprintf(e->out, "\tstr %c%u, [x14]\n", fp_width(t), reg);
-}
-
-static void write_register_slot(Emitter *e, unsigned reg, size_t source)
-{
-    size_t spill = e->register_spills[reg];
-    if (reg >= 32) {
-        fp_load(e, spill ? 0 : reg - 32, source);
-        if (spill) {
-            frame_address(e, 14, spill);
-            fputs("\tstr q0, [x14]\n", e->out);
-        }
-    } else {
-        slot_load(e, spill ? 9 : reg, source);
-        if (spill)
-            fprintf(e->out, "\tstr x9, [x29, #-%zu]\n", spill);
-    }
 }
 
 static void adjust_stack(FILE *out, size_t size, bool pop)
@@ -217,23 +156,14 @@ static void object_store(FILE *out, Type *t, unsigned src, unsigned at)
 static void object_address(Emitter *e, Symbol *symbol)
 {
     if (symbol->local) {
-        if (symbol->owner == e->ir->function) {
-            slot_address(e, 9, symbol->slot);
-        } else {
-            enclosing_frame(e, symbol->owner, 9);
-            frame_offset(e, 9, 9, symbol->frame_offset);
-            if (!symbol->type->variable_size)
-                align_address(e, 9, symbol_alignment(symbol));
-        }
+        slot_address(e, 9, symbol->slot);
     } else if (symbol->thread_local_storage) {
         const char *name = symbol->assembly;
-        sync_register_spills(e, argument_register_mask(2, 0), true);
         fprintf(e->out, "\tadrp x0, :tlsdesc:%s\n\tldr x1, [x0, #:tlsdesc_lo12:%s]\n"
                         "\tadd x0, x0, #:tlsdesc_lo12:%s\n\t.tlsdesccall %s\n\tblr x1\n",
                 name, name, name, name);
-        sync_register_spills(e, 0, false);
-        fputs("\tmrs x9, tpidr_el0\n\tadd x9, x9, x0\n", e->out);
-    } else if (symbol->internal && !symbol->weak_reference) {
+            fputs("\tmrs x9, tpidr_el0\n\tadd x9, x9, x0\n", e->out);
+    } else if (symbol->internal) {
         fprintf(e->out, "\tadrp x9, %s\n\tadd x9, x9, :lo12:%s\n",
                 symbol->assembly, symbol->assembly);
     } else {
@@ -276,7 +206,7 @@ static void binary_instruction(Emitter *e, Inst *in)
             case '>': case GE: helper = "__getf2"; break;
             default: helper = "__eqtf2"; break;
             }
-            quad_call(e, helper, 0, 2);
+            quad_call(e, helper);
             if (!cond) {
                 fp_store(e, 0, in->dest);
                 return;
@@ -352,9 +282,9 @@ static void cast_instruction(Emitter *e, Inst *in)
         fp_load(e, 0, in->a);
         if (b->kind == TY_FLOAT) {
             if (quad(a) && !quad(b))
-                quad_call(e, to == 's' ? "__trunctfsf2" : "__trunctfdf2", 0, 1);
+                quad_call(e, to == 's' ? "__trunctfsf2" : "__trunctfdf2");
             else if (!quad(a) && quad(b))
-                quad_call(e, from == 's' ? "__extendsftf2" : "__extenddftf2", 0, 1);
+                quad_call(e, from == 's' ? "__extendsftf2" : "__extenddftf2");
             else if (from != to)
                 fprintf(out, "\tfcvt %c0, %c0\n", to, from);
             fp_store(e, 0, in->dest);
@@ -362,10 +292,10 @@ static void cast_instruction(Emitter *e, Inst *in)
         }
         if (quad(a) && b->kind == TY_BOOL) {
             fputs("\tmovi v1.16b, #0\n", out);
-            quad_call(e, "__eqtf2", 0, 2);
+            quad_call(e, "__eqtf2");
             fputs("\tcmp w0, #0\n\tcset w9, ne\n", out);
         } else if (quad(a)) {
-            quad_call(e, b->uns ? "__fixunstfdi" : "__fixtfdi", 0, 1);
+            quad_call(e, b->uns ? "__fixunstfdi" : "__fixtfdi");
             fputs("\tmov x9, x0\n", out);
         } else if (b->kind == TY_BOOL)
             fprintf(out, "\tfcmp %c0, #0.0\n\tcset w9, ne\n", from);
@@ -376,7 +306,7 @@ static void cast_instruction(Emitter *e, Inst *in)
         if (b->kind == TY_FLOAT) {
             if (quad(b)) {
                 fputs("\tmov x0, x9\n", out);
-                quad_call(e, a->uns ? "__floatunditf" : "__floatditf", 1, 0);
+                quad_call(e, a->uns ? "__floatunditf" : "__floatditf");
             } else {
                 fprintf(out, "\t%ccvtf %c0, x9\n", a->uns ? 'u' : 's', to);
             }
@@ -393,7 +323,7 @@ typedef struct {
     ArgumentKind kind;
     unsigned count, element;
     size_t offsets[4];
-    bool stack, vector_members, decimal_members, complex_bfloat;
+    bool stack;
     unsigned reg;
     size_t offset;
 } Argument;
@@ -401,30 +331,12 @@ typedef struct { unsigned gp, fp; size_t stack; } ArgumentState;
 
 static bool hfa(Type *t, size_t offset, Argument *a)
 {
-    if (t->kind == TY_COMPLEX && t->base->bfloat) {
-        /* A single complex BF value occupies two SIMD registers. */
-        if (a->count)
-            return false;
-        a->element = t->base->size;
-        a->offsets[a->count++] = offset;
-        a->offsets[a->count++] = offset + a->element;
-        a->complex_bfloat = true;
-        return true;
-    }
     if (t->kind == TY_COMPLEX)
         return hfa(t->base, offset, a) && hfa(t->base, offset + t->base->size, a);
-    /* Baseline GNU AArch64 classifies records of scalar BF members as composites. */
-    if (t->bfloat)
-        return false;
-    bool vector = t->kind == TY_VECTOR && (t->size == 8 || t->size == 16);
-    bool decimal = t->kind == TY_DECIMAL;
-    if (t->kind == TY_FLOAT || decimal || vector) {
-        if (a->count == 4 || (a->count && (a->element != t->size || a->vector_members != vector ||
-                                         a->decimal_members != decimal || a->complex_bfloat)))
+    if (t->kind == TY_FLOAT) {
+        if (a->count == 4 || (a->count && (a->element != t->size)))
             return false;
         a->element = t->size;
-        a->vector_members = vector;
-        a->decimal_members = decimal;
         a->offsets[a->count++] = offset;
         return true;
     }
@@ -452,23 +364,15 @@ static bool hfa(Type *t, size_t offset, Argument *a)
         for (size_t j = 0; j < t->members.len; j++) {
             Argument branch = {0};
             if (!hfa(t->members.data[j].type, offset, &branch) ||
-                (largest.count && (largest.element != branch.element ||
-                                   largest.vector_members != branch.vector_members ||
-                                   largest.decimal_members != branch.decimal_members ||
-                                   largest.complex_bfloat != branch.complex_bfloat)))
+                (largest.count && (largest.element != branch.element)))
                 return false;
             if (branch.count > largest.count)
                 largest = branch;
         }
         if (largest.count > 4 - a->count ||
-            (a->count && (a->element != largest.element || a->vector_members != largest.vector_members ||
-                          a->decimal_members != largest.decimal_members || a->complex_bfloat ||
-                          largest.complex_bfloat)))
+            (a->count && (a->element != largest.element)))
             return false;
         a->element = largest.element;
-        a->vector_members = largest.vector_members;
-        a->decimal_members = largest.decimal_members;
-        a->complex_bfloat = largest.complex_bfloat;
         for (unsigned j = 0; j < largest.count; j++)
             a->offsets[a->count++] = largest.offsets[j];
         return true;
@@ -480,8 +384,6 @@ static Argument argument_model(Type *t)
 {
     if (t->variable_size)
         return (Argument){.kind = ARG_INDIRECT, .count = 1};
-    if (t->bfloat)
-        return (Argument){.kind = ARG_FP, .count = 1, .element = t->size};
     Argument a = {.kind = ARG_FP};
     if (hfa(t, 0, &a))
         return a;
@@ -490,42 +392,12 @@ static Argument argument_model(Type *t)
     return (Argument){.kind = ARG_GP, .count = (address_value(t) || integer128(t)) ? (t->size + 7) / 8 : 1};
 }
 
-static Argument parameter_model(Type *t)
-{
-    Argument a = argument_model(t);
-    /* A direct one-lane TF vector argument is split across two SIMD registers. */
-    if (t->kind == TY_VECTOR && t->size == 16 && quad(t->base)) {
-        a.count = 2;
-        a.element = 8;
-        a.offsets[1] = 8;
-    }
-    return a;
-}
-
-static unsigned argument_alignment(Type *type)
-{
-    /* AAPCS64 uses the alignment before applying a whole-record attribute. */
-    return type->record_alignment ? type->member_alignment : abi_alignment(type);
-}
-
-static bool narrow_float_vector(Type *t)
-{
-    return t->kind == TY_VECTOR && t->size < 8 && t->base->kind == TY_FLOAT;
-}
-
 static Argument classify(ArgumentState *state, Type *t)
 {
-    Argument a = parameter_model(t);
+    Argument a = argument_model(t);
     unsigned *next = a.kind == ARG_FP ? &state->fp : &state->gp;
-    unsigned type_alignment = argument_alignment(t);
+    unsigned type_alignment = t->align;
     size_t alignment = a.kind == ARG_INDIRECT ? 8 : type_alignment > 8 ? type_alignment : 8;
-    if (narrow_float_vector(t)) {
-        state->gp = 8;
-        a.stack = true;
-        a.offset = align_to(state->stack, alignment);
-        state->stack = a.offset + align_to(t->size, 8);
-        return a;
-    }
     if (a.kind == ARG_GP && alignment >= 16)
         *next = (*next + 1) & ~1u;
     if (a.count <= 8 - *next) {
@@ -589,7 +461,7 @@ static void parameters(Emitter *e)
     ArgumentState state = {0};
     for (size_t i = 0; i < function->params.len; i++) {
         Symbol *param = function->params.data[i];
-        Type *t = parameter_abi_type(param->type);
+        Type *t = param->type;
         Argument place = classify(&state, t);
         slot_address(e, 14, param->slot);
         if (t->variable_size) {
@@ -623,7 +495,7 @@ static void parameters(Emitter *e)
                 object_load(e->out, t, 9, 13);
                 object_store(e->out, t, 9, 14);
             }
-        } else if (t->kind == TY_FLOAT || t->kind == TY_DECIMAL) {
+        } else if (t->kind == TY_FLOAT) {
             fprintf(e->out, "\tstr %c%u, [x14]\n", fp_width(t), place.reg);
         } else if (integer128(t)) {
             fprintf(e->out, "\tstp x%u, x%u, [x14]\n", place.reg, place.reg + 1);
@@ -652,17 +524,15 @@ static void va_start_instruction(Emitter *e, Inst *in)
 static void va_arg_instruction(Emitter *e, Inst *in)
 {
     Type *t = in->type;
-    Argument model = parameter_model(t);
+    Argument model = argument_model(t);
     bool fp = model.kind == ARG_FP, indirect = model.kind == ARG_INDIRECT;
     unsigned idx = e->next_label++;
     FILE *out = e->out;
     unsigned reg_offset = fp ? 28 : 24;
     unsigned increment = model.count * (fp ? 16 : 8);
     size_t size = indirect ? 8 : align_to(t->size, 8);
-    bool aligned = !indirect && argument_alignment(t) > 8;
+    bool aligned = !indirect && t->align > 8;
     slot_load(e, 9, in->a);
-    if (narrow_float_vector(t))
-        fprintf(out, "\tstr wzr, [x9, #24]\n\tb .Lvstack%u_%u\n", e->function_id, idx);
     fprintf(out, "\tldrsw x10, [x9, #%u]\n\ttbz x10, #63, .Lvstack%u_%u\n",
             reg_offset, e->function_id, idx);
     if (!fp && aligned)
@@ -711,14 +581,10 @@ static void call_instruction(Emitter *e, Inst *in)
     size_t outgoing = align_to(state.stack, 16);
     adjust_stack(e->out, outgoing, false);
     state = (ArgumentState){0};
-    uint64_t occupied = 0;
     for (size_t i = 0; i < in->args.len; i++) {
         size_t id = in->args.data[i];
         Type *t = in->arg_types.data[i];
         Argument place = classify(&state, t);
-        if (!place.stack)
-            occupied |= ((UINT64_C(1) << place.count) - 1) <<
-                        (place.reg + (place.kind == ARG_FP ? 32 : 0));
         if (place.stack) {
             stack_address(e->out, false, place.offset);
             if (place.kind == ARG_INDIRECT) {
@@ -743,7 +609,7 @@ static void call_instruction(Emitter *e, Inst *in)
         } else if (address_value(t)) {
             slot_load(e, 9, id);
             aggregate_registers(e->out, t, place, 9, true);
-        } else if (t->kind == TY_FLOAT || t->kind == TY_DECIMAL) {
+        } else if (t->kind == TY_FLOAT) {
             fp_load(e, place.reg, id);
         } else if (integer128(t)) {
             slot_pair(e, place.reg, place.reg + 1, id, true);
@@ -754,37 +620,21 @@ static void call_instruction(Emitter *e, Inst *in)
     Argument result = argument_model(in->type);
     if (result.kind == ARG_INDIRECT) {
         slot_load(e, 8, in->dest);
-        occupied |= UINT64_C(1) << 8;
     }
-    if (in->b) {
-        slot_load(e, 18, in->b);
-        occupied |= UINT64_C(1) << 18;
-    } else if (in->symbol && in->symbol->owner) {
-        enclosing_frame(e, in->symbol->owner, 18);
-        occupied |= UINT64_C(1) << 18;
-    }
-    bool got_call = call_through_got(e->context, in->symbol);
     if (!in->symbol)
         slot_load(e, 16, in->a);
-    if (!in->symbol || got_call)
-        occupied |= UINT64_C(1) << 16;
-    sync_register_spills(e, occupied, true);
-    if (got_call) {
-        const char *name = in->symbol->assembly;
-        fprintf(e->out, "\tadrp x16, :got:%s\n\tldr x16, [x16, :got_lo12:%s]\n\tblr x16\n", name, name);
-    } else if (in->symbol) {
+    if (in->symbol) {
         fprintf(e->out, "\tbl %s\n", in->symbol->assembly);
     } else {
         fputs("\tblr x16\n", e->out);
     }
-    sync_register_spills(e, 0, false);
     adjust_stack(e->out, outgoing, true);
     if (address_value(in->type)) {
         if (result.kind != ARG_INDIRECT) {
             slot_load(e, 9, in->dest);
             aggregate_registers(e->out, in->type, result, 9, false);
         }
-    } else if (in->type->kind == TY_FLOAT || in->type->kind == TY_DECIMAL) {
+    } else if (in->type->kind == TY_FLOAT) {
         fp_store(e, 0, in->dest);
     } else if (integer128(in->type)) {
         slot_pair(e, 0, 1, in->dest, false);
@@ -817,46 +667,10 @@ static void memory_loop(Emitter *e, size_t size, bool copy)
     }
 }
 
-static void stack_pin_checkpoint(Emitter *e, size_t pin, bool restoring)
-{
-    if (!pin)
-        return;
-    if (restoring) {
-        fputs("\tldr x10, [sp]\n", e->out);
-        slot_store(e, 10, pin);
-    } else {
-        slot_load(e, 10, pin);
-        fputs("\tstr x10, [sp]\n", e->out);
-    }
-}
-
-static void setjmp_instruction(Emitter *e, Inst *in)
-{
-    FILE *out = e->out;
-    unsigned label = ++e->next_label;
-    slot_load(e, 9, in->a);
-    /* The GNU buffer starts with the frame pointer, continuation and stack pointer. */
-    fprintf(out, "\tadr x10, .Lsetjmp%u_%u\n\tstp x29, x10, [x9]\n",
-            e->function_id, label);
-    fputs("\tmov x10, sp\n\tstr x10, [x9, #16]\n", out);
-    stack_pin_checkpoint(e, in->b, false);
-    fprintf(out, "\tmov w9, #0\n\tb .Lsetjmp_done%u_%u\n.Lsetjmp%u_%u:\n",
-            e->function_id, label, e->function_id, label);
-    fputs("\t.word 0xd50324df // bti jc\n", out);
-    sync_registers(e, e->jump_registers, true);
-    stack_pin_checkpoint(e, in->b, true);
-    fputs("\tmov w9, #1\n", out);
-    fprintf(out, ".Lsetjmp_done%u_%u:\n", e->function_id, label);
-    slot_store(e, 9, in->dest);
-}
-
 static void instruction(Emitter *e, Inst *in)
 {
     FILE *out = e->out;
     switch (in->code) {
-    case I_FLOW_STATEMENT: case I_FALLTHROUGH: case I_CASE_BOUNDARY: case I_NOP:
-    case I_NONNULL_COMPARE: case I_NONNULL_WRITE:
-        break;
     case I_IMMEDIATE:
         number(out, 9, in->immediate);
         if (integer128(in->type) || quad(in->type)) {
@@ -884,59 +698,6 @@ static void instruction(Emitter *e, Inst *in)
         else
             slot_address(e, 9, in->a);
         slot_store(e, 9, in->dest);
-        break;
-    case I_SYSTEM_REGISTER: {
-        const char *name = in->op == SYSREG_FPCR ? "fpcr" :
-                           in->op == SYSREG_FPSR ? "fpsr" : "tpidr_el0";
-        if (in->a) {
-            slot_load(e, 9, in->a);
-            fprintf(out, "\tmsr %s, x9\n", name);
-        } else {
-            fprintf(out, "\tmrs x9, %s\n", name);
-            normalize(out, in->type, 9);
-            slot_store(e, 9, in->dest);
-        }
-        break;
-    }
-    case I_FRAME:
-        enclosing_frame(e, in->symbol, 9);
-        slot_store(e, 9, in->dest);
-        break;
-    case I_FRAME_RETURN:
-        slot_load(e, 9, in->a);
-        /* XPACLRI is a hint on cores without pointer authentication. */
-        fputs("\tldr x9, [x9, #8]\n\tmov x10, x30\n\tmov x30, x9\n"
-              "\t.word 0xd50320ff // xpaclri\n\tmov x9, x30\n\tmov x30, x10\n", out);
-        slot_store(e, 9, in->dest);
-        break;
-    case I_REGISTER_READ: {
-        unsigned reg = in->symbol->register_binding - 1;
-        size_t spill = e->register_spills[reg];
-        if (reg >= 32) {
-            if (spill) {
-                frame_address(e, 14, spill);
-                fprintf(out, "\tldr %c0, [x14]\n", fp_width(in->type));
-                reg = 32;
-            }
-            fp_store(e, reg - 32, in->dest);
-        } else if (in->type->size == 8 && !spill) {
-            slot_store(e, reg, in->dest);
-        } else {
-            if (spill) {
-                fprintf(out, "\tldr x9, [x29, #-%zu]\n", spill);
-                reg = 9;
-            }
-            if (in->type->kind == TY_BOOL)
-                fprintf(out, "\tuxtb w9, w%u\n", reg);
-            else if (reg != 9)
-                fprintf(out, "\tmov x9, x%u\n", reg);
-            normalize(out, in->type, 9);
-            slot_store(e, 9, in->dest);
-        }
-        break;
-    }
-    case I_REGISTER_WRITE:
-        write_register_slot(e, in->symbol->register_binding - 1, in->a);
         break;
     case I_LOAD:
         slot_load(e, 10, in->a);
@@ -1000,12 +761,12 @@ static void instruction(Emitter *e, Inst *in)
             char r = fp_width(in->source_type);
             if (quad(in->source_type)) {
                 if (in->op == '-') {
-                    quad_call(e, "__negtf2", 0, 1);
+                    quad_call(e, "__negtf2");
                     fp_store(e, 0, in->dest);
                     break;
                 }
                 fputs("\tmovi v1.16b, #0\n", out);
-                quad_call(e, "__eqtf2", 0, 2);
+                quad_call(e, "__eqtf2");
                 fputs("\tcmp w0, #0\n\tcset w9, eq\n", out);
                 slot_store(e, 9, in->dest);
                 break;
@@ -1029,32 +790,12 @@ static void instruction(Emitter *e, Inst *in)
     case I_BINARY: binary_instruction(e, in); break;
     case I_LABEL:
         fprintf(out, ".L%u_%zu:\n", e->function_id, in->label);
-        if (in->symbol && in->symbol->label_address_taken)
-            fprintf(out, "%s:\n", in->symbol->assembly);
-        break;
-    case I_INDIRECT_JUMP:
-        slot_load(e, 9, in->a);
-        fputs("\tbr x9\n", out);
         break;
     case I_TRAP: fputs("\tbrk #0\n", out); break;
-    case I_SPECULATION_BARRIER: fputs("\tdsb sy\n\tisb\n", out); break;
-    case I_SETJMP: setjmp_instruction(e, in); break;
-    case I_LONGJMP:
-        slot_load(e, 9, in->a);
-        fputs("\tldp x10, x16, [x9]\n\tldr x9, [x9, #16]\n"
-              "\tmov x29, x10\n\tmov sp, x9\n\tbr x16\n", out);
-        break;
-    case I_PREFETCH: {
-        static const char *const locality[] = {"l1strm", "l3keep", "l2keep", "l1keep"};
-        slot_load(e, 9, in->a);
-        fprintf(out, "\tprfm %s%s, [x9]\n", in->op ? "pst" : "pld", locality[in->immediate]);
-        break;
-    }
     case I_JUMP:
         fprintf(out, "\tb .L%u_%zu\n", e->function_id, in->label);
         break;
     case I_STACK_SAVE:
-        stack_pin_checkpoint(e, in->b, false);
         fputs("\tmov x9, sp\n", out);
         slot_store(e, 9, in->dest);
         break;
@@ -1063,16 +804,12 @@ static void instruction(Emitter *e, Inst *in)
         slot_load(e, 10, in->a);
         unsigned align = in->immediate > 16 ? (unsigned)in->immediate : 16;
         fprintf(out, "\tsub x9, x9, x10\n\tand x9, x9, #-%u\n\tmov sp, x9\n", align);
-        /* Leave a word at each restorable stack position for the saved alloca pin. */
-        if (e->stack_checkpoint_pin)
-            fputs("\tsub sp, sp, #16\n", out);
         slot_store(e, 9, in->dest);
         break;
     }
     case I_STACK_RESTORE:
         slot_load(e, 9, in->a);
         fputs("\tmov sp, x9\n", out);
-        stack_pin_checkpoint(e, in->b, true);
         break;
     case I_ZERO:
         slot_load(e, 9, in->a);
@@ -1106,7 +843,7 @@ static void instruction(Emitter *e, Inst *in)
                     slot_load(e, 9, in->a);
                     aggregate_registers(out, result, model, 9, true);
                 }
-            } else if (result->kind == TY_FLOAT || result->kind == TY_DECIMAL)
+            } else if (result->kind == TY_FLOAT)
                 fp_load(e, 0, in->a);
             else if (integer128(result))
                 slot_pair(e, 0, 1, in->a, true);
@@ -1118,23 +855,6 @@ static void instruction(Emitter *e, Inst *in)
     }
 }
 
-static size_t maximum_outgoing_stack(const FunctionIR *ir)
-{
-    size_t maximum = 0;
-    for (size_t i = 0; i < ir->instructions.len; i++) {
-        const Inst *in = &ir->instructions.data[i];
-        if (in->code != I_CALL)
-            continue;
-        ArgumentState state = {0};
-        for (size_t j = 0; j < in->args.len; j++)
-            classify(&state, in->arg_types.data[j]);
-        size_t outgoing = align_to(state.stack, 16);
-        if (outgoing > maximum)
-            maximum = outgoing;
-    }
-    return maximum;
-}
-
 static void emit_function(Context *c, FILE *out, Symbol *s, unsigned id)
 {
     FunctionIR ir;
@@ -1142,15 +862,9 @@ static void emit_function(Context *c, FILE *out, Symbol *s, unsigned id)
         return;
     Emitter e = {.context = c, .out = out, .ir = &ir, .function_id = id};
     e.offsets = alloc(c, (ir.slots.len + 1) * sizeof *e.offsets);
-    if (s->has_builtin_setjmp)
-        e.jump_registers = asm_call_saved_registers(c) & ~c->global_registers;
-    e.stack_checkpoint_pin = has_stack_checkpoints(s) && s->has_stack_alloca;
-    uint64_t saved_registers = c->global_register_spills | e.jump_registers;
-    size_t frame = asm_register_spill_layout(saved_registers, e.register_spills);
+    size_t frame = 0;
     for (size_t i = 0; i < ir.slots.len; i++)
         e.offsets[i + 1] = layout_frame_slot(&frame, ir.slots.data[i]);
-    for (size_t i = 0; i < s->locals.len; i++)
-        s->locals.data[i]->frame_offset = e.offsets[s->locals.data[i]->slot];
     if (argument_model(s->type->base).kind == ARG_INDIRECT) {
         frame = align_to(frame, 8) + 8;
         e.indirect_return = frame;
@@ -1160,29 +874,12 @@ static void emit_function(Context *c, FILE *out, Symbol *s, unsigned id)
         e.varargs_fp = e.varargs_gp + 128;
         frame = e.varargs_fp;
     }
-    if (e.stack_checkpoint_pin)
-        frame += 16;
     frame = align_to(frame, 16);
-    check_frame_size(c, s, frame);
-    if (!c->failed && !c->syntax_only && (c->stack_usage_report ||
-        warning_enabled(c, WARNING_STACK_USAGE, s->function_end_loc))) {
-        size_t outgoing = maximum_outgoing_stack(&ir);
-        check_stack_usage(c, &ir, frame, outgoing, outgoing != 0);
-    }
     if (c->failed)
         return;
-    emit_function_entry(c, out, s, id);
+    emit_function_entry(c, out, s);
     fputs("\tstp x29, x30, [sp, #-16]!\n\tmov x29, sp\n", out);
-    if (frame > 4095 && e.register_spills[15]) {
-        fputs("\tstr x15, [sp, #-16]!\n", out);
-        adjust_stack(out, frame - 16, false);
-        fputs("\tldr x15, [x29, #-16]\n", out);
-    } else {
-        adjust_stack(out, frame, false);
-    }
-    sync_registers(&e, saved_registers, false);
-    if (s->static_chain)
-        slot_store(&e, 18, s->static_chain->slot);
+    adjust_stack(out, frame, false);
     if (e.indirect_return) {
         frame_address(&e, 14, e.indirect_return);
         fputs("\tstr x8, [x14]\n", out);
@@ -1199,12 +896,6 @@ static void emit_function(Context *c, FILE *out, Symbol *s, unsigned id)
     for (size_t i = 0; i < ir.instructions.len; i++)
         instruction(&e, &ir.instructions.data[i]);
     fprintf(out, ".Lreturn%u:\n", e.function_id);
-    Argument result = argument_model(s->type->base);
-    uint64_t return_registers = 0;
-    if (s->type->base->kind != TY_VOID && result.kind != ARG_INDIRECT)
-        return_registers = result.kind == ARG_FP ? argument_register_mask(0, result.count) :
-                                                 argument_register_mask(result.count, 0);
-    sync_register_spills(&e, return_registers, true);
     fputs("\tmov sp, x29\n\tldp x29, x30, [sp], #16\n\tret\n", out);
     fprintf(out, "\t.size %s, .-%s\n", s->assembly, s->assembly);
 }
@@ -1213,15 +904,11 @@ bool emit_aarch64(Context *c, FILE *out)
 {
     for (size_t i = 0; i < c->globals.len && !c->failed; i++) {
         Symbol *s = c->globals.data[i];
-        emit_symbol_linkage(out, s);
-        if (s->alias)
-            continue;
         if (s->type->kind == TY_FUNC && s->body)
             emit_function(c, out, s, (unsigned)i);
-        else if (s->type->kind != TY_FUNC && !global_register(s) && (s->defined || s->tentative))
+        else if (s->type->kind != TY_FUNC && (s->defined || s->tentative))
             emit_static_data(c, out, s);
     }
-    emit_lifecycle_functions(c, out);
     fputs("\t.section .note.GNU-stack,\"\",%progbits\n", out);
     return !c->failed && !ferror(out);
 }

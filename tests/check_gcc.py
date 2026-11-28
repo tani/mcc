@@ -118,7 +118,7 @@ def check(profile, compiler, build, jobs):
         verify_overflow_trap(compiler, flags, build, env)
     goals = ["check", "check-extended"]
     if (ROOT / "c-testsuite/tests/single-exec").is_dir():
-        goals += ["check-strict", "check-suite"]
+        goals += ["check-strict"]
     else:
         print("Upstream c-testsuite checkout absent. Running local tests.", flush=True)
     subprocess.run([*make, *goals], cwd=ROOT, env=env, check=True)

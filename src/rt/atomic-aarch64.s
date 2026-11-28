@@ -52,3 +52,13 @@ __mcc_atomic_fence:
     .word 0xd5033bbf // dmb ish
     ret
 .size __mcc_atomic_fence, .-__mcc_atomic_fence
+
+.weak __mcc_atomic_object_lock
+.global __mcc_atomic_shared_lock
+.hidden __mcc_atomic_shared_lock
+.type __mcc_atomic_shared_lock, %function
+__mcc_atomic_shared_lock:
+    adrp x0, :got:__mcc_atomic_object_lock
+    ldr x0, [x0, :got_lo12:__mcc_atomic_object_lock]
+    ret
+.size __mcc_atomic_shared_lock, .-__mcc_atomic_shared_lock
