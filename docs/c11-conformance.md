@@ -42,8 +42,8 @@ make check-gcc
   focused probes in `tests/` and the matrices
   `check_integer_arithmetic_matrix.py`, `check_pp_integer_model.py`,
   `check_aggregate_abi.py`, `check_utf8_identifiers.py`,
-  `check_include_macro_headers.py`, `check_complex_rational_range.py`, and
-  `check_freestanding_tls.py`.
+  `check_include_macro_headers.py`, `check_complex_rational_range.py`,
+  `check_decimal_literals.py`, and `check_freestanding_tls.py`.
 - `tests/check_elf_tools.py` exercises `mcc`, `mas`, and `mld` together,
   including a GCC-built runtime ABI caller with DWARF unwind data.
 - `c-testsuite-extended/bootstrap.py` builds mcc with GCC and twice with
@@ -90,12 +90,12 @@ target environment lacks it.
 - Compiler runtime coverage is deliberately narrow: binary128/quad floating
   arithmetic, complex helpers, integer helpers, floating ABI, C11 atomics and
   the `atomic_api` fence/flag functions, `__mcc_memcpy`, unwinding, and startup.
-- Optional IEC 60559 behavior, every math domain/pole/underflow case, exact
-  decimal-to-binary conversion for arbitrary long literals, and full
-  implementation-defined behavior documentation remain incomplete. Static
-  floating division by zero and the hosted `main` signature are checked for
-  the documented forms, but this does not establish all optional
-  floating-point behavior.
+- Optional IEC 60559 behavior and every math domain/pole/underflow case remain
+  incomplete. Static floating division by zero, AArch64 normal/subnormal
+  boundary underflow flags, exact decimal literal conversion, and the hosted
+  `main` signature are checked for the documented forms, but this does not
+  establish all optional floating-point behavior. The implementation-defined
+  behavior inventory remains partial.
 - The freestanding model covers the documented startup and runtime operations;
   it is not a general-purpose TLS allocator or a complete libc replacement.
 - Non-C11 dialects, GNU extensions, inline assembly, and OpenMP/OpenACC are

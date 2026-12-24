@@ -775,8 +775,8 @@ cast:
 
 unary:
     postfix
-  | INC unary { $$ = assign(c, '+', $2, integer(c, @1, 1, type_int(c, 3, false)), false, @1); }
-  | DEC unary { $$ = assign(c, '-', $2, integer(c, @1, 1, type_int(c, 3, false)), false, @1); }
+  | INC unary { $$ = increment(c, '+', $2, false, @1); }
+  | DEC unary { $$ = increment(c, '-', $2, false, @1); }
   | unary_op cast { $$ = unary(c, $1, $2, @1); }
   | SIZEOF unevaluated_operand unary {
       if ($3->width) error(c, @1, "sizeof cannot be applied to a bit-field");
@@ -803,8 +803,8 @@ postfix:
   | postfix '(' arguments_opt ')' { $$ = call(c, $1, $3, @2); }
   | postfix '.' name { $$ = field(c, $1, $3, false, @3); }
   | postfix ARROW name { $$ = field(c, $1, $3, true, @3); }
-  | postfix INC { $$ = assign(c, '+', $1, integer(c, @2, 1, type_int(c, 3, false)), true, @2); }
-  | postfix DEC { $$ = assign(c, '-', $1, integer(c, @2, 1, type_int(c, 3, false)), true, @2); }
+  | postfix INC { $$ = increment(c, '+', $1, true, @2); }
+  | postfix DEC { $$ = increment(c, '-', $1, true, @2); }
   ;
 
 arguments_opt:

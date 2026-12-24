@@ -75,6 +75,7 @@ def main():
             "check_integer_arithmetic_matrix.py",
             "check_pp_integer_model.py",
             "check_complex_rational_range.py",
+            "check_decimal_literals.py",
             "check_freestanding_tls.py",
         )
         for name in matrices:

@@ -3,6 +3,12 @@
 
 #pragma STDC FENV_ACCESS ON
 
+#if defined(__aarch64__)
+#define BOUNDARY_FLAGS (FE_INEXACT | FE_UNDERFLOW)
+#else
+#define BOUNDARY_FLAGS FE_INEXACT
+#endif
+
 /* Test values immediately around the midpoint between the largest subnormal
    and the smallest normal value. All inputs are exact in long double. */
 #define CHECK(type, midpoint, delta, minimum, largest) do { \
@@ -14,14 +20,16 @@
         for (int j = 0; j < 3; ++j) { \
             if (feclearexcept(FE_ALL_EXCEPT)) return 3; \
             volatile type result = samples[j]; \
-            int flags = fetestexcept(FE_INEXACT); \
+            int flags = fetestexcept(FE_INEXACT | FE_UNDERFLOW); \
             int upper = i == 1 || (i == 0 && j != 0); \
-            if (result != (upper ? (minimum) : (largest)) || !flags) return 4; \
+            if (result != (upper ? (minimum) : (largest)) || \
+                (flags & BOUNDARY_FLAGS) != BOUNDARY_FLAGS) return 4; \
             if (feclearexcept(FE_ALL_EXCEPT)) return 5; \
             result = -samples[j]; \
-            flags = fetestexcept(FE_INEXACT); \
+            flags = fetestexcept(FE_INEXACT | FE_UNDERFLOW); \
             upper = i == 2 || (i == 0 && j != 0); \
-            if (result != (upper ? -(minimum) : -(largest)) || !flags) return 6; \
+            if (result != (upper ? -(minimum) : -(largest)) || \
+                (flags & BOUNDARY_FLAGS) != BOUNDARY_FLAGS) return 6; \
         } \
     } \
 } while (0)

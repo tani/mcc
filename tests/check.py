@@ -1536,11 +1536,27 @@ int hinted_caller(int n) { register int value = n; return hinted_helper(value); 
         succeeded([binary])
         # C11 prohibits defining or undefining the mandatory predefined macros.
         for name in (b"__STDC__", b"__STDC_HOSTED__", b"__STDC_VERSION__",
+                     b"__STDC_UTF_16__", b"__STDC_UTF_32__",
                      b"__FILE__", b"__LINE__", b"__DATE__", b"__TIME__"):
             for directive in (b"#define " + name + b" 1\n", b"#undef " + name + b"\n"):
                 result = command([compiler, "-std=c11", "-pedantic-errors", "-fsyntax-only", "-"],
                                  source=directive + b"int x;\n")
                 assert result.returncode and b"cannot " in result.stderr, result.stderr
+        succeeded([compiler, "-std=c11", "-pedantic-errors", "-fsyntax-only", "-"], source=br"""
+#include <stdio.h>
+#ifdef __STDC_IEC_559__
+#error __STDC_IEC_559__ must not be defined
+#endif
+#ifdef __STDC_IEC_559_COMPLEX__
+#error __STDC_IEC_559_COMPLEX__ must not be defined
+#endif
+#ifdef __STDC_IEC_60559_BFP__
+#error __STDC_IEC_60559_BFP__ must not be defined
+#endif
+#ifdef __STDC_IEC_60559_COMPLEX__
+#error __STDC_IEC_60559_COMPLEX__ must not be defined
+#endif
+""")
         # Inject clock failures to exercise the required valid date/time fallback.
         clock_mock = root / "clock-mock.so"
         succeeded([gcc, "-x", "c", "-shared", "-fPIC", "-o", clock_mock, "-"], source=br"""
@@ -2806,6 +2822,11 @@ int asm, __asm, __asm__, __int128, __int128_t, __uint128_t, __attribute, __signe
             b"struct S { int x; }; int f(void) { register struct S r; return &r.x != 0; }",
         ):
             assert command([compiler, "-std=c11", "-fsyntax-only", "-"], source=source).returncode != 0
+        succeeded([compiler, "-std=c11", "-pedantic-errors", "-fsyntax-only", "-"], source=br"""
+#if __STDC_UTF_16__ != 1 || __STDC_UTF_32__ != 1 || __STDC_ISO_10646__ < 201112L
+#error missing C11 Unicode environment macros
+#endif
+""")
         succeeded([compiler, "-std=c11", "-pedantic-errors", "-", "-o", binary], source=br"""
 struct S { int x; };
 int f(register int n) { register int result = n + 1; return result; }

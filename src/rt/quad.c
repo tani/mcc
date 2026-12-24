@@ -208,7 +208,8 @@ static Wide encode(Wide sig, int exponent, bool negative)
     int shift = top_bit(sig) - (FRACTION + ROUND_BITS);
     exponent += shift;
     sig = shift < 0 ? left(sig, (unsigned)-shift) : sticky_right(sig, (unsigned)shift);
-    if (exponent < MIN_EXP) {
+    bool tiny = exponent < MIN_EXP;
+    if (tiny) {
         sig = sticky_right(sig, (unsigned)(MIN_EXP - exponent));
         exponent = MIN_EXP;
     }
@@ -224,7 +225,7 @@ static Wide encode(Wide sig, int exponent, bool negative)
     }
     uint64_t biased = sig.hi & LEADING ? (uint64_t)(exponent + BIAS) : 0;
     if (inexact)
-        mcc_raise_fp(INEXACT | (biased ? 0u : UNDERFLOW));
+        mcc_raise_fp(INEXACT | ((tiny || !biased) ? UNDERFLOW : 0));
     return (Wide){sig.lo, (negative ? SIGN : 0) | biased << 48 | (sig.hi & (LEADING - 1))};
 }
 
@@ -425,7 +426,8 @@ static uint64_t truncate(QuadValue a, unsigned fraction, unsigned exp_bits)
         return sign | (uint64_t)limit << fraction | payload;
     }
     unsigned shift = FRACTION - fraction - ROUND_BITS;
-    if (x.exponent < minimum) {
+    bool tiny = x.exponent < minimum;
+    if (tiny) {
         shift += (unsigned)(minimum - x.exponent);
         x.exponent = minimum;
     }
@@ -442,7 +444,7 @@ static uint64_t truncate(QuadValue a, unsigned fraction, unsigned exp_bits)
     }
     uint64_t exponent = significand & leading ? (uint64_t)(x.exponent + bias) : 0;
     if (extended.lo & 7)
-        mcc_raise_fp(INEXACT | (exponent ? 0u : UNDERFLOW));
+        mcc_raise_fp(INEXACT | ((tiny || !exponent) ? UNDERFLOW : 0));
     return sign | exponent << fraction | (significand & (leading - 1));
 }
 

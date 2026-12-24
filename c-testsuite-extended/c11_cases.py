@@ -2,6 +2,15 @@
 
 # Each executable checks observable behavior and exits zero on success.
 EXECUTION = {
+    "void-pointer-relational": r'''
+        #include <stddef.h>
+        int main(void) {
+            int values[2] = {1, 2};
+            void *first = values, *second = values + 1;
+            return !(first < second && second > first &&
+                     first <= first && second >= second);
+        }
+    ''',
     "declaration-named-void-parameter": r'''
         void f(void x);
         static inline int declared(void);
@@ -3383,6 +3392,13 @@ CONSTRAINTS = {
     "void-conditional-test": ("int f(void) { return (void)0 ? 1 : 2; }", "condition must have scalar type"),
     "void-conditional-value": ("int f(void) { return 1 ? (void)0 : 2; }", "incompatible conditional operands"),
     "void-array-index": ("int f(int *p) { return p[(void)0]; }", "invalid binary operands"),
+    "complex-increment": ("_Complex double z = 1.0; void f(void) { z++; }",
+                           "increment and decrement require a real or pointer operand"),
+    "complex-decrement": ("double _Complex z = 1.0; void f(void) { --z; }",
+                           "increment and decrement require a real or pointer operand"),
+    "scalar-extra-braces": ("int x = {{1}};", "scalar initializer has too many braces"),
+    "array-scalar-extra-braces": ("int a[2] = {{{1}}, {2}};",
+                                   "scalar initializer has too many braces"),
     "void-sizeof-expression": ("int f(void) { return sizeof((void)0); }", "operand requires a complete object type"),
     "void-compound-assignment": ("void f(void) { int x = 0; x += (void)0; }", "invalid binary operands"),
     "void-initializer": ("int f(void) { int x = (void)0; return x; }", "invalid conversion"),

@@ -62,7 +62,9 @@ static bool predefined(const char *name)
 static bool protected_macro(const char *name)
 {
     return predefined(name) || equal(name, "defined") || equal(name, "__STDC__") ||
-           equal(name, "__STDC_HOSTED__") || equal(name, "__STDC_VERSION__");
+           equal(name, "__STDC_HOSTED__") || equal(name, "__STDC_VERSION__") ||
+           equal(name, "__STDC_ISO_10646__") || equal(name, "__STDC_UTF_16__") ||
+           equal(name, "__STDC_UTF_32__");
 }
 
 static bool defined(Context *c, const char *name)
@@ -982,7 +984,8 @@ static bool read_source(Context *c, const char *path, FILE *file, Tokens *result
         } else if (!active) {
             continue;
         } else if (is(directive, "define")) {
-            if (args.len && args.data[0].kind == WORD && protected_macro(args.data[0].text))
+            if (args.len && args.data[0].kind == WORD && protected_macro(args.data[0].text) &&
+                !equal(args.data[0].text, "__STDC_ISO_10646__"))
                 error(c, loc, "cannot redefine '%s'", args.data[0].text);
             else
                 define(c, args, loc);
@@ -1059,7 +1062,8 @@ bool preprocess(Context *c, const char *path, FILE *input, Tokens *result)
     c->date_macro = quoted(c, date_buffer);
     c->time_macro = quoted(c, time_buffer);
     static const char *const builtins[] = {
-        "__STDC__=1", "__MCC__=1",
+        "__STDC__=1", "__STDC_ISO_10646__=201706L", "__STDC_UTF_16__=1",
+        "__STDC_UTF_32__=1", "__GCC_IEC_559=0", "__GCC_IEC_559_COMPLEX=0", "__MCC__=1",
         "__linux__=1", "__unix__=1", "__LP64__=1", "__SIZEOF_POINTER__=8", "__BIGGEST_ALIGNMENT__=16"
     };
     for (size_t i = 0; i < sizeof builtins / sizeof *builtins; i++)

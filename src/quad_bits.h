@@ -25,6 +25,7 @@ static inline Integer128 quad_to_x87(Integer128 bits, unsigned mode, unsigned *f
     uint64_t fraction = ((bits.hi & UINT64_C(0xffffffffffff)) << 15) | (bits.lo >> 49);
     uint64_t tail = bits.lo & ((UINT64_C(1) << 49) - 1);
     uint64_t significand = fraction | (exponent ? leading : 0);
+    bool tiny = exponent == 0;
     if (exponent == 0x7fff) {
         uint64_t quiet = leading >> 1;
         if ((fraction || tail) && !(fraction & quiet)) {
@@ -44,7 +45,8 @@ static inline Integer128 quad_to_x87(Integer128 bits, unsigned mode, unsigned *f
         }
     }
     if (tail)
-        *flags |= FP_INEXACT | (!exponent ? FP_UNDERFLOW : 0u) | (exponent == 0x7fff ? FP_OVERFLOW : 0u);
+        *flags |= FP_INEXACT | ((tiny || !exponent) ? FP_UNDERFLOW : 0u) |
+                  (exponent == 0x7fff ? FP_OVERFLOW : 0u);
     return (Integer128){significand, sign | exponent};
 }
 

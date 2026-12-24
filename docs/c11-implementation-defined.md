@@ -67,13 +67,43 @@ trailing integer through both the original and a copied `va_list`. It also
 checks unsigned wraparound, real and complex floating-point and pointer atomic updates, and
 thread and signal fences. It runs in one thread
 and does not establish that every runtime operation is independent of libc.
-A separate test startup demonstrates initializing the main thread's TLS for a
-bounded, static non-PIE Linux executable before C code accesses thread-local
-objects. It uses the ELF program headers and the target thread-pointer mechanism;
-it is test code, not a general-purpose startup or a multi-thread TLS allocator.
-The implementation does not yet document a
-complete standalone startup and termination environment; that remains part of
-the freestanding conformance work.
+The supported standalone Linux model is a static, non-PIE ELF executable for
+AArch64 or x86-64. The application supplies `_start` (for example, in an
+assembly object), compiles its C translation units with `-ffreestanding -c`,
+and links those objects with the target `libmccrt.a` using `_start` as the
+linker entry point. The resulting executable must have no dynamic interpreter
+and no unresolved symbols. The Linux kernel enters `_start` with the target
+initial process stack (`argc`, `argv`, `envp`, auxiliary vector); mcc's runtime
+does not parse or validate that stack and does not supply an entry point or
+C-library initialization. `_start` must preserve the target ABI stack
+alignment when it calls C code.
+
+There is no implicit call to `main`, and the name and signature of the C entry
+function are selected by the startup object. The tests exercise
+`int freestanding_entry(void)` and a variant that receives the initial stack
+pointer. If the entry returns, `_start` supplies the return value to the Linux
+exit system call (93 on AArch64, 60 on x86-64). This terminates the process
+directly: mcc supplies no hosted `exit` processing, `atexit` handling, stdio or
+locale flushing, or signal setup. The startup object controls termination and
+must perform any required cleanup before invoking the exit system call.
+
+The freestanding runtime provides only the compiler helpers needed by generated
+code (quad and complex arithmetic, integer helpers, floating ABI, C11 atomics,
+the atomic API fence/flag functions, internal memory copy, unwinding, and the
+documented startup support). It is not a libc; the program and its startup must
+supply any other operating-system services. The ordinary driver still links
+glibc when used without `-c`; this does not change `__STDC_HOSTED__`, which is
+controlled by `-ffreestanding`.
+
+If the program uses `_Thread_local` objects, the startup object must initialize
+the main thread's static TLS image before accessing them: allocate a
+suitably-aligned TLS block, copy the PT_TLS `filesz` bytes, zero the remaining
+`memsz` bytes, and install the target thread pointer (AArch64 `tpidr_el0`;
+x86-64 `arch_prctl(ARCH_SET_FS)`). mcc's runtime does not allocate TLS blocks,
+register dynamic TLS modules, or provide a multi-thread TLS allocator. The
+separate `check_freestanding_tls.py` test documents and exercises this bounded
+static startup model, using the ELF program headers and the target thread
+pointer; it is test startup code rather than a general-purpose TLS library.
 
 ## Preprocessing whitespace and stringification
 
@@ -160,6 +190,28 @@ limits; the scanner rejects a single source file larger than `INT_MAX - 3`
 bytes. The smoke tests distinguish identifiers with common ASCII prefixes up
 to 1023 characters, including external variables and functions referenced
 across separately compiled translation units.
+
+## Predefined environment macros
+
+mcc defines `__STDC__` as `1` and `__STDC_VERSION__` as `201112L`.
+`__STDC_HOSTED__` is `1` in hosted mode and `0` with `-ffreestanding`.
+`__STDC_UTF_16__` and `__STDC_UTF_32__` are defined as `1`, matching the
+UTF-16 code units of `u` literals and the UTF-32 code points of `U` literals.
+`__STDC_ISO_10646__` is defined as `201706L`, reflecting the Unicode scalar
+values stored in `wchar_t` objects and wide character constants. These
+environment macros are protected from user `#undef` and from incompatible
+redefinition.
+
+mcc does not define `__STDC_IEC_559__`, `__STDC_IEC_559_COMPLEX__`,
+`__STDC_IEC_60559_BFP__`, `__STDC_IEC_60559_COMPLEX__`, or
+`__STDC_LIB_EXT1__`, because it does not claim complete optional IEC 60559
+floating-point behavior or Annex K bounds-checking interfaces. It defines the
+compatibility intent macros `__GCC_IEC_559` and `__GCC_IEC_559_COMPLEX` as
+`0`, so glibc's `<stdc-predef.h>` does not enable those standard macros when
+a target header is included. It supports complex types, atomics, and
+variable-length arrays, so it does not define `__STDC_NO_COMPLEX__`,
+`__STDC_NO_ATOMICS__`, or `__STDC_NO_VLA__`. `__STDC_MB_MIGHT_NEQ_WC__` is not
+defined for the supported target encodings.
 
 ## Character and string literals
 
@@ -297,25 +349,32 @@ exception flags through the normal floating-point path. The static and runtime
 cases in `c-testsuite-extended/c11_cases.py` and `fenv-modes-runtime.c` check
 representative operations.
 
-At the normal/subnormal boundary, the observed underflow flag depends on the
-conversion path. For example, when a `long double` value halfway between the
-largest float subnormal and `FLT_MIN` is converted to float under round-to-nearest,
-the result is `FLT_MIN`. On AArch64, mcc's binary128 conversion does not raise
-`FE_UNDERFLOW` for this case; the tested system compiler does. On x86-64 both
-tested compilers raise it. The numeric results and `FE_INEXACT` are checked in
-`fenv-boundary-runtime.c`; the test does not require the underflow flag to match
-the system compiler. These observations do not establish every underflow case
-or claim optional IEC 60559 conformance.
+At the normal/subnormal boundary, the AArch64 binary128 conversion helpers
+track tininess before rounding. For example, when a `long double` value
+immediately below `FLT_MIN` or `DBL_MIN` is converted to the narrower type
+under round-to-nearest, the rounded result can be the minimum normal value,
+while `FE_UNDERFLOW` and `FE_INEXACT` are still raised because the exact value
+was tiny before rounding. `fenv-boundary-runtime.c` checks the numeric results
+and both flags for that target on both sides of the midpoint and with both
+signs. On x86-64, conversions between x87 `long double` and narrower formats
+use x87 hardware instructions; the x87 hardware's tininess detection is after
+rounding, so the test requires the numeric result and `FE_INEXACT` there but
+does not require `FE_UNDERFLOW`. In this environment the boundary test is
+executed natively on AArch64 only. These observations cover the documented
+boundary cases, not every possible underflow operation or optional IEC 60559
+mode.
 
-For decimal floating literals, mcc uses the host C library's floating conversion
-with the compiler's default rounding environment. `float` and `double` use the
-corresponding host conversion. For x86-64 `long double`, a compiler running on
-x86-64 converts directly to x87; a compiler running on AArch64 first converts
-to binary128 and then rounds to x87. The latter can select an adjacent x87
-value near a midpoint because of double rounding. Representative midpoint cases
-and repeated occurrences of the same literal are checked by the extended
-suite. This observation does not establish conversion accuracy for every
-decimal exponent or arbitrarily long input.
+Decimal floating literals are converted from the source text directly to the
+target format using exact integer arithmetic and round-to-nearest-even. The
+conversion parses the complete mantissa and decimal exponent, so it does not
+depend on the host's `long double` format and does not double-round when
+cross-compiling between binary128 and x87. Arbitrarily long mantissas and
+exponents are handled within available translation resources. This chooses the
+nearest representable value, one of the choices permitted by C11 6.4.4.2;
+`tests/check_decimal_literals.py` compares emitted constants for `float`,
+`double`, and both `long double` formats against an independent exact Python
+integer implementation. The extended floating-point matrices additionally
+cover midpoint and constant-expression behavior.
 
 ## Volatile object accesses
 

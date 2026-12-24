@@ -1303,6 +1303,386 @@ static Integer128 hex_float_literal(const char *text, unsigned format)
                        WIDE_OR, true);
 }
 
+typedef struct {
+    uint32_t *words;
+    size_t length, capacity;
+} DecimalBig;
+
+static void decimal_big_reserve(Context *c, DecimalBig *b, size_t need)
+{
+    if (need <= b->capacity)
+        return;
+    size_t capacity = b->capacity ? b->capacity : 8;
+    while (capacity < need) {
+        if (capacity > SIZE_MAX / 2) {
+            capacity = need;
+            break;
+        }
+        capacity *= 2;
+    }
+    uint32_t *words = alloc(c, capacity * sizeof *words);
+    if (b->length)
+        memcpy(words, b->words, b->length * sizeof *words);
+    memset(words + b->length, 0, (capacity - b->length) * sizeof *words);
+    b->words = words;
+    b->capacity = capacity;
+}
+
+static void decimal_big_trim(DecimalBig *b)
+{
+    while (b->length && b->words[b->length - 1] == 0)
+        b->length--;
+}
+
+static void decimal_big_add_small(Context *c, DecimalBig *b, uint32_t value)
+{
+    uint64_t carry = value;
+    size_t index = 0;
+    while (carry) {
+        if (index == b->length) {
+            decimal_big_reserve(c, b, index + 1);
+            b->words[index] = 0;
+            b->length++;
+        }
+        uint64_t sum = (uint64_t)b->words[index] + carry;
+        b->words[index] = (uint32_t)sum;
+        carry = sum >> 32;
+        index++;
+    }
+    decimal_big_trim(b);
+}
+
+static void decimal_big_mul_small(Context *c, DecimalBig *b, uint32_t multiplier)
+{
+    if (!multiplier) {
+        b->length = 0;
+        return;
+    }
+    if (!b->length)
+        return;
+    uint64_t carry = 0;
+    for (size_t i = 0; i < b->length; i++) {
+        uint64_t product = (uint64_t)b->words[i] * multiplier + carry;
+        b->words[i] = (uint32_t)product;
+        carry = product >> 32;
+    }
+    if (carry) {
+        decimal_big_reserve(c, b, b->length + 1);
+        b->words[b->length] = (uint32_t)carry;
+        b->length++;
+    }
+    decimal_big_trim(b);
+}
+
+static void decimal_big_mul_pow10(Context *c, DecimalBig *b, uint64_t exponent)
+{
+    static const uint32_t powers[] = {
+        1u, 10u, 100u, 1000u, 10000u, 100000u, 1000000u, 10000000u, 100000000u
+    };
+    while (exponent >= 9) {
+        decimal_big_mul_small(c, b, 1000000000u);
+        exponent -= 9;
+    }
+    if (exponent)
+        decimal_big_mul_small(c, b, powers[exponent]);
+}
+
+static void decimal_big_copy(Context *c, DecimalBig *destination, const DecimalBig *source)
+{
+    if (!source->length) {
+        destination->length = 0;
+        return;
+    }
+    decimal_big_reserve(c, destination, source->length);
+    memcpy(destination->words, source->words, source->length * sizeof *destination->words);
+    destination->length = source->length;
+}
+
+static int64_t decimal_big_bits(const DecimalBig *b)
+{
+    if (!b->length)
+        return 0;
+    uint32_t top = b->words[b->length - 1];
+    int64_t bits = (int64_t)(b->length - 1) * 32;
+    while (top) {
+        bits++;
+        top >>= 1;
+    }
+    return bits;
+}
+
+static int decimal_big_compare(const DecimalBig *a, const DecimalBig *b)
+{
+    if (a->length != b->length)
+        return a->length < b->length ? -1 : 1;
+    for (size_t i = a->length; i > 0; i--) {
+        if (a->words[i - 1] != b->words[i - 1])
+            return a->words[i - 1] < b->words[i - 1] ? -1 : 1;
+    }
+    return 0;
+}
+
+static void decimal_big_shift_left(Context *c, DecimalBig *b, size_t bits)
+{
+    if (!bits || !b->length)
+        return;
+    size_t words = bits / 32;
+    unsigned remainder = (unsigned)(bits % 32);
+    size_t length = b->length + words + (remainder ? 1 : 0);
+    uint32_t *destination = alloc(c, length * sizeof *destination);
+    memset(destination, 0, length * sizeof *destination);
+    if (remainder) {
+        uint64_t carry = 0;
+        for (size_t i = 0; i < b->length; i++) {
+            uint64_t value = ((uint64_t)b->words[i] << remainder) | carry;
+            destination[i + words] = (uint32_t)value;
+            carry = value >> 32;
+        }
+        if (carry)
+            destination[b->length + words] = (uint32_t)carry;
+    } else {
+        memcpy(destination + words, b->words, b->length * sizeof *destination);
+    }
+    b->words = destination;
+    b->length = length;
+    b->capacity = length;
+    decimal_big_trim(b);
+}
+
+static void decimal_big_subtract(DecimalBig *a, const DecimalBig *b)
+{
+    uint64_t borrow = 0;
+    for (size_t i = 0; i < a->length; i++) {
+        uint64_t av = a->words[i];
+        uint64_t bv = i < b->length ? b->words[i] : 0;
+        uint64_t subtract = bv + borrow;
+        if (av < subtract) {
+            a->words[i] = (uint32_t)(av - subtract);
+            borrow = 1;
+        } else {
+            a->words[i] = (uint32_t)(av - subtract);
+            borrow = 0;
+        }
+    }
+    decimal_big_trim(a);
+}
+
+static int decimal_big_compare_shifted(Context *c, const DecimalBig *a, const DecimalBig *b,
+                                       int64_t shift)
+{
+    DecimalBig scaled = {0};
+    if (shift >= 0) {
+        decimal_big_copy(c, &scaled, b);
+        decimal_big_shift_left(c, &scaled, (size_t)shift);
+        return decimal_big_compare(a, &scaled);
+    }
+    decimal_big_copy(c, &scaled, a);
+    decimal_big_shift_left(c, &scaled, (size_t)(-shift));
+    return decimal_big_compare(&scaled, b);
+}
+
+static bool decimal_big_divmod(Context *c, const DecimalBig *numerator,
+                               const DecimalBig *denominator, Integer128 *quotient,
+                               DecimalBig *remainder)
+{
+    decimal_big_copy(c, remainder, numerator);
+    *quotient = (Integer128){0, 0};
+    if (decimal_big_compare(numerator, denominator) < 0)
+        return true;
+    int64_t bits = decimal_big_bits(numerator) - decimal_big_bits(denominator);
+    if (bits > 127)
+        return false;
+    while (bits >= 0 && decimal_big_compare_shifted(c, numerator, denominator, bits) < 0)
+        bits--;
+    if (bits < 0)
+        return true;
+    for (int64_t i = bits; i >= 0; i--) {
+        DecimalBig shifted = {0};
+        decimal_big_copy(c, &shifted, denominator);
+        decimal_big_shift_left(c, &shifted, (size_t)i);
+        if (decimal_big_compare(remainder, &shifted) >= 0) {
+            decimal_big_subtract(remainder, &shifted);
+            if (i < 64)
+                quotient->lo |= UINT64_C(1) << (unsigned)i;
+            else
+                quotient->hi |= UINT64_C(1) << (unsigned)(i - 64);
+        }
+    }
+    return true;
+}
+
+static Integer128 float_zero_bits(bool negative, unsigned format)
+{
+    if (format == 10)
+        return (Integer128){0, negative ? UINT64_C(0x8000) : UINT64_C(0)};
+    if (!negative)
+        return (Integer128){0, 0};
+    return wide_shift_left((Integer128){1, 0}, format * 8u - 1u);
+}
+
+static Integer128 float_infinity_bits(bool negative, unsigned format)
+{
+    uint64_t bias = (uint64_t)wide_fp_bias(format);
+    if (format == 10)
+        return (Integer128){UINT64_C(1) << 63,
+                            2 * bias + 1 + (negative ? UINT64_C(0x8000) : UINT64_C(0))};
+    Integer128 bits = wide_shift_left((Integer128){2 * bias + 1, 0},
+                                      wide_fp_precision(format) - 1);
+    if (negative)
+        bits = wide_binary(bits, wide_shift_left((Integer128){1, 0}, format * 8u - 1u),
+                           WIDE_OR, true);
+    return bits;
+}
+
+static Integer128 float_encoded_bits(Integer128 significand, uint64_t biased,
+                                     bool negative, unsigned format)
+{
+    if (format == 10)
+        return (Integer128){significand.lo,
+                            biased | (negative ? UINT64_C(0x8000) : UINT64_C(0))};
+    Integer128 fraction = wide_binary(significand,
+                                      wide_mask(wide_fp_precision(format) - 1),
+                                      WIDE_AND, true);
+    Integer128 bits = wide_binary(fraction,
+                                  wide_shift_left((Integer128){biased, 0},
+                                                  wide_fp_precision(format) - 1),
+                                  WIDE_OR, true);
+    if (negative)
+        bits = wide_binary(bits, wide_shift_left((Integer128){1, 0}, format * 8u - 1u),
+                           WIDE_OR, true);
+    return bits;
+}
+
+/* Convert decimal literals directly to the target format with exact integer
+   arithmetic. This avoids host long-double precision differences and double
+   rounding, including for arbitrarily long mantissas and exponents. */
+static Integer128 decimal_float_literal(Context *c, const char *text,
+                                        const char *number_end, unsigned format)
+{
+    const char *p = text;
+    bool negative = false;
+    if (*p == '+' || *p == '-') {
+        negative = *p == '-';
+        p++;
+    }
+    const char *mantissa_end = number_end;
+    const char *exponent_at = NULL;
+    for (const char *q = p; q < number_end; q++) {
+        if (*q == 'e' || *q == 'E') {
+            mantissa_end = q;
+            exponent_at = q;
+            break;
+        }
+    }
+    DecimalBig digits = {0};
+    bool point = false, significant = false;
+    int64_t fraction_digits = 0, significant_digits = 0;
+    for (const char *q = p; q < mantissa_end; q++) {
+        if (*q == '.') {
+            point = true;
+            continue;
+        }
+        if (*q < '0' || *q > '9')
+            continue;
+        uint32_t digit = (uint32_t)(*q - '0');
+        if (point)
+            fraction_digits++;
+        if (digit != 0)
+            significant = true;
+        if (significant)
+            significant_digits++;
+        decimal_big_mul_small(c, &digits, 10u);
+        decimal_big_add_small(c, &digits, digit);
+    }
+    if (!significant)
+        return float_zero_bits(negative, format);
+    int64_t explicit_exponent = 0;
+    bool exponent_negative = false;
+    if (exponent_at) {
+        const char *q = exponent_at + 1;
+        if (q < number_end && (*q == '+' || *q == '-')) {
+            exponent_negative = *q == '-';
+            q++;
+        }
+        while (q < number_end) {
+            if (*q >= '0' && *q <= '9' && explicit_exponent < 1000000000) {
+                explicit_exponent = explicit_exponent * 10 + (int64_t)(*q - '0');
+                if (explicit_exponent > 1000000000)
+                    explicit_exponent = 1000000000;
+            }
+            q++;
+        }
+        if (exponent_negative)
+            explicit_exponent = -explicit_exponent;
+    }
+    int64_t decimal_exponent = explicit_exponent - fraction_digits;
+    int64_t decimal_magnitude = decimal_exponent + significant_digits - 1;
+    int64_t bias = (int64_t)wide_fp_bias(format);
+    int64_t precision = (int64_t)wide_fp_precision(format);
+    int64_t maximum_decimal = ((bias + 2) * 302) / 1000 + 5;
+    int64_t minimum_decimal = -(((bias + precision + 2) * 302) / 1000 + 5);
+    if (decimal_magnitude > maximum_decimal)
+        return float_infinity_bits(negative, format);
+    if (decimal_magnitude < minimum_decimal)
+        return float_zero_bits(negative, format);
+
+    DecimalBig numerator = digits;
+    DecimalBig denominator = {0};
+    decimal_big_add_small(c, &denominator, 1);
+    if (decimal_exponent >= 0)
+        decimal_big_mul_pow10(c, &numerator, (uint64_t)decimal_exponent);
+    else
+        decimal_big_mul_pow10(c, &denominator, (uint64_t)(-decimal_exponent));
+    int64_t exponent = decimal_big_bits(&numerator) - decimal_big_bits(&denominator);
+    while (decimal_big_compare_shifted(c, &numerator, &denominator, exponent) < 0)
+        exponent--;
+    while (decimal_big_compare_shifted(c, &numerator, &denominator, exponent + 1) >= 0)
+        exponent++;
+    int64_t minimum_normal = 1 - bias;
+    int64_t minimum_subnormal = minimum_normal - precision + 1;
+    if (exponent > bias)
+        return float_infinity_bits(negative, format);
+    if (exponent < minimum_subnormal - 1)
+        return float_zero_bits(negative, format);
+    bool subnormal = exponent < minimum_normal;
+    int64_t unit = subnormal ? minimum_subnormal : exponent - (precision - 1);
+    DecimalBig left = {0}, right = {0};
+    decimal_big_copy(c, &left, &numerator);
+    decimal_big_copy(c, &right, &denominator);
+    if (unit >= 0)
+        decimal_big_shift_left(c, &right, (size_t)unit);
+    else
+        decimal_big_shift_left(c, &left, (size_t)(-unit));
+    Integer128 significand = {0, 0};
+    DecimalBig remainder = {0};
+    if (!decimal_big_divmod(c, &left, &right, &significand, &remainder))
+        return float_infinity_bits(negative, format);
+    DecimalBig twice = {0};
+    decimal_big_copy(c, &twice, &remainder);
+    decimal_big_shift_left(c, &twice, 1);
+    int rounding = decimal_big_compare(&twice, &right);
+    if (rounding > 0 || (rounding == 0 && (significand.lo & UINT64_C(1)))) {
+        significand.lo++;
+        if (!significand.lo)
+            significand.hi++;
+    }
+    int64_t final_exponent = exponent;
+    Integer128 normal_limit = wide_shift_left((Integer128){1, 0}, (unsigned)(precision - 1));
+    if (subnormal) {
+        if (wide_compare(significand, normal_limit, true) < 0)
+            return float_encoded_bits(significand, 0, negative, format);
+        final_exponent = minimum_normal;
+    }
+    Integer128 overflow_limit = wide_shift_left((Integer128){1, 0}, (unsigned)precision);
+    if (wide_compare(significand, overflow_limit, true) >= 0) {
+        significand = wide_shift_right(significand, 1u, true);
+        final_exponent++;
+    }
+    if (final_exponent > bias)
+        return float_infinity_bits(negative, format);
+    return float_encoded_bits(significand, (uint64_t)(final_exponent + bias), negative, format);
+}
+
 Node *literal(Context *c, Token token)
 {
     const char *s = token.text;
@@ -1353,41 +1733,28 @@ Node *literal(Context *c, Token token)
     bool hex = s[0] == '0' && (s[1] == 'x' || s[1] == 'X');
     if (strchr(s, '.') || strpbrk(s, hex ? "pP" : "eE")) {
         char *end;
-        long double real = strtold(s, &end);
+        (void)strtold(s, &end);
+        const char *number_end = end;
         unsigned width = 8;
         if (*end && (end[0] == 'f' || end[0] == 'F')) {
             width = 4;
-            real = strtof(s, NULL);
             end++;
         }
         else if (*end && (end[0] == 'l' || end[0] == 'L')) {
             width = c->target->long_double_size;
             end++;
-        } else {
-            real = strtod(s, NULL);
         }
         if (end == s || *end || (hex && !strpbrk(s, "pP")))
             error(c, token.loc, "invalid floating constant '%s'", s);
         Node *n = node(c, N_FLOAT, token.loc, NULL, NULL);
         n->type = type_float(c, width);
-        n->real = real;
-        if (hex) {
-            Integer128 bits = hex_float_literal(s, floating_format(c->target, n->type));
-            n->integer = bits.lo;
-            n->integer_high = bits.hi;
-            n->flags |= FLOAT_BITS_LITERAL;
-        } else if (binary128(c->target, n->type)) {
-#if defined(__aarch64__)
-            Float128 quad = (Float128)real;
-#else
-            Float128 quad = strtof128(s, NULL);
-#endif
-            Integer128 bits;
-            memcpy(&bits, &quad, sizeof bits);
-            n->integer = bits.lo;
-            n->integer_high = bits.hi;
-            n->flags |= FLOAT_BITS_LITERAL;
-        }
+        n->real = 0.0L;
+        Integer128 bits = hex ?
+            hex_float_literal(s, floating_format(c->target, n->type)) :
+            decimal_float_literal(c, s, number_end, floating_format(c->target, n->type));
+        n->integer = bits.lo;
+        n->integer_high = bits.hi;
+        n->flags |= FLOAT_BITS_LITERAL;
         return n;
     }
     char *end;
@@ -1869,7 +2236,7 @@ static Type *common_pointer(Context *c, Node *a, Node *b, bool allow_null_void, 
     Type *x = left->base, *y = right->base, *base;
     if (compatible_pointer_targets(x, y)) {
         diagnose_array_qualification(c, x, y, loc);
-        if (!allow_null_void && !object_type(x)) {
+        if (!allow_null_void && x->kind != TY_VOID && !object_type(x)) {
             error(c, loc, "ordered comparison requires pointers to object types");
             return NULL;
         }
@@ -2197,6 +2564,13 @@ Node *subscript(Context *c, Node *left, Node *right, Loc loc)
         return n;
     n->flags |= SUBSCRIPT_ARRAY;
     return n;
+}
+
+Node *increment(Context *c, int op, Node *lhs, bool postfix, Loc loc)
+{
+    if (lhs->type->kind == TY_COMPLEX)
+        error(c, loc, "increment and decrement require a real or pointer operand");
+    return assign(c, op, lhs, integer(c, loc, 1, type_int(c, 3, false)), postfix, loc);
 }
 
 Node *assign(Context *c, int op, Node *lhs, Node *rhs, bool postfix, Loc loc)
@@ -3448,6 +3822,10 @@ static Node *initializer(Context *c, Type **destination, Node *init)
     if (!aggregate(t)) {
         if (init->list.len != 1 || init->list.data[0]->kind == N_DESIGNATE) {
             error(c, init->loc, "scalar initializer requires one element");
+            return init;
+        }
+        if (init->list.data[0]->kind == N_INIT) {
+            error(c, init->loc, "scalar initializer has too many braces");
             return init;
         }
         return initializer(c, destination, init->list.data[0]);

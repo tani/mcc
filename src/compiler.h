@@ -292,6 +292,7 @@ Node *constant_component(Context *, Node *, bool);
 Node *subscript(Context *, Node *, Node *, Loc);
 Node *binary(Context *, int, Node *, Node *, Loc);
 Node *assign(Context *, int, Node *, Node *, bool, Loc);
+Node *increment(Context *, int, Node *, bool, Loc);
 Node *convert(Context *, Node *, Type *, Loc);
 Node *integer_promote(Context *, Node *);
 Node *cast_expression(Context *, Node *, Type *, Loc);
