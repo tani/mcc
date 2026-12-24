@@ -4,6 +4,7 @@
 }
 %code requires {
 #include "compiler.h"
+typedef struct { Type *type; unsigned alignment; bool has_alignas; } ParsedTypeName;
 #define YYLLOC_DEFAULT(Current, Rhs, N) do { \
     (Current) = YYRHSLOC(Rhs, (N) ? 1 : 0); \
     if (N) { \
@@ -16,19 +17,70 @@
 #include <string.h>
 
 static int yylex(YYSTYPE *, Loc *, Context *);
+static int identifier_token(Context *, Token);
+static Type *ordinary_type_name(Context *c, ParsedTypeName name, Loc loc)
+{
+    if (name.has_alignas)
+        error(c, loc, "_Alignas is not permitted in a type name");
+    return name.type;
+}
+#define LEAVE_SCOPE() do { \
+    leave_scope(c); \
+    if (yychar == IDENT || yychar == TYPE_NAME || yychar == TYPE_LABEL) { \
+        yychar = identifier_token(c, yylval.token); \
+        YY_LAC_DISCARD("scope changed"); \
+    } \
+} while (0)
 static void yyerror(Loc *loc, Context *c, const char *message)
 {
     error(c, *loc, "%s", message);
 }
 
-static Specs combine_specs(Specs a, Specs b)
+static const char *assertion_text(Context *c, Node *message)
 {
+    if (!message || message->kind != N_SYMBOL || !message->symbol || !message->symbol->bytes)
+        return "";
+    Symbol *string = message->symbol;
+    unsigned width = message->type->base->size;
+    char *text = alloc(c, string->byte_count * 4 + 1);
+    size_t out = 0;
+    for (size_t i = 0; i + width < string->byte_count; i += width) {
+        unsigned value = 0;
+        for (unsigned j = 0; j < width; j++)
+            value |= (unsigned)string->bytes[i + j] << (8 * j);
+        if (value < 32 || value == 127) {
+            text[out++] = '\\';
+            text[out++] = (char)('0' + (value >> 6));
+            text[out++] = (char)('0' + ((value >> 3) & 7));
+            text[out++] = (char)('0' + (value & 7));
+        } else if (value < 128 || width == 1) {
+            text[out++] = (char)value;
+        }
+    }
+    text[out] = 0;
+    return text;
+}
+
+static Specs combine_specs(Context *c, Specs a, Specs b, Loc loc)
+{
+    unsigned storage = S_TYPEDEF | S_EXTERN | S_STATIC | S_AUTO | S_REGISTER | S_THREAD;
+    if (a.flags & b.flags & storage)
+        error(c, loc, "duplicate storage-class specifier");
     return (Specs){
         .flags = a.flags | b.flags,
         .type = a.type ? a.type : b.type,
+        .record_tag = a.record_tag ? a.record_tag : b.record_tag,
+        .record_tag_union = a.record_tag ? a.record_tag_union : b.record_tag_union,
+        .enum_reference = a.enum_reference || b.enum_reference,
         .iso_alignment = a.iso_alignment > b.iso_alignment ? a.iso_alignment : b.iso_alignment,
         .has_alignas = a.has_alignas || b.has_alignas,
-        .noreturn_specifier = a.noreturn_specifier || b.noreturn_specifier
+        .noreturn_specifier = a.noreturn_specifier || b.noreturn_specifier,
+        .anonymous_record_specifier = a.anonymous_record_specifier || b.anonymous_record_specifier,
+        .anonymous_record_declares_tag = a.anonymous_record_declares_tag || b.anonymous_record_declares_tag,
+        .typedef_name_specifier = a.typedef_name_specifier || b.typedef_name_specifier,
+        .atomic_type_specifier = a.atomic_type_specifier || b.atomic_type_specifier,
+        .atomic_declares_tag = a.atomic_declares_tag || b.atomic_declares_tag,
+        .alignment_declares_tag = a.alignment_declares_tag || b.alignment_declares_tag
     };
 }
 
@@ -51,6 +103,7 @@ static Specs combine_specs(Specs a, Specs b)
     Nodes nodes;
     Tokens tokens;
     Type *type;
+    ParsedTypeName type_name;
     Decl *decl;
     Specs specs;
     Members members;
@@ -61,37 +114,33 @@ static Specs combine_specs(Specs a, Specs b)
 %token <token> IDENT TYPE_NAME TYPE_LABEL NUMBER_TOKEN STRING_TOKEN CHAR_TOKEN
 %token VOID BOOL CHAR SHORT INT LONG FLOAT DOUBLE SIGNED UNSIGNED COMPLEX
 %token <token> INTERNAL_FLOAT128
-%token COMPLEX_BUILTIN NAN_LITERAL
+%token COMPLEX_BUILTIN COMPLEX_UNIT NAN_LITERAL
 %token TYPEDEF EXTERN STATIC AUTO REGISTER CONST VOLATILE RESTRICT INLINE NORETURN THREAD_LOCAL
 %token ATOMIC_TYPE ATOMIC_QUALIFIER
-%token STRUCT UNION ENUM ENUM_BASE_COLON
+%token STRUCT UNION ENUM
 %token IF ELSE WHILE DO FOR RETURN BREAK CONTINUE SWITCH CASE DEFAULT GOTO
-%token SIZEOF ALIGNAS ALIGNOF STATIC_ASSERT GENERIC VA_ARG TYPEOF OFFSETOF
-%token TYPEOF_UNQUAL
-%token TRUE_LITERAL FALSE_LITERAL
+%token SIZEOF ALIGNAS ALIGNOF STATIC_ASSERT GENERIC VA_ARG OFFSETOF
 %token INC DEC ARROW AND OR SHL SHR EQ NE LE GE ELLIPSIS
 %token ADD_ASSIGN SUB_ASSIGN MUL_ASSIGN DIV_ASSIGN MOD_ASSIGN
 %token SHL_ASSIGN SHR_ASSIGN AND_ASSIGN XOR_ASSIGN OR_ASSIGN
 %precedence TYPE_NAME
 %precedence PREFER_TYPE
-%precedence ENUM_BASE_COMPLETE
-%precedence CONST VOLATILE RESTRICT ATOMIC_QUALIFIER
 %precedence IF_WITHOUT_ELSE
 %precedence ELSE
 
 %type <name> name label_name tag_opt
-%type <flags> mod_flags builtin enum_scalar
-%type <specs> specs declaration_head enum_spec mods mod builtin_list internal_float alignas_spec
-%type <specs> record_intro
+%type <flags> mod_flags builtin alignment_intro atomic_intro
+%type <specs> specs declaration_head enum_spec mods mod builtin_list internal_float alignas_spec atomic_spec
+%type <specs> record_intro record
 %type <decl> declarator direct_declarator pointers abstract_opt abstract_declarator direct_abstract
-%type <decl> brackets parameters parameter_list function_parameters member_declarator
+%type <decl> brackets parameters parameter_list old_identifier_list function_parameters member_declarator
 %type <decls> member_declarators
-%type <type> record enum_base enum_storage_type type_name typeof_spec atomic_spec
+%type <type_name> type_name
 %type <flags> record_kind
 %type <flags> quals qualifier
 %type <members> member_list member_declaration
 %type <node> compound block_item declaration init_declarators initialized declared initializer function_definition
-%type <node> statement statement_body expression expression_opt assignment conditional logical_or logical_and
+%type <node> statement statement_body scoped_statement if_head while_head switch_head expression expression_opt assignment_opt assignment conditional logical_or logical_and
 %type <node> bit_or bit_xor bit_and equality relation shift additive multiplicative cast unary
 %type <node> postfix primary string_list for_init
 %type <tokens> string_tokens
@@ -114,26 +163,33 @@ external:
   ;
 
 function_definition:
-    declaration_head declarator { $<node>$ = begin_function(c, $1, $2, @2); }
-    compound { end_function(c, $4); $$ = $<node>3; }
+    declaration_head declarator { begin_old_parameters(c, $1, $2, @2); }
+    old_declarations { finish_old_parameters(c); $<node>$ = begin_function(c, $1, $2, @2); }
+    compound { end_function(c, $6); $$ = $<node>5; }
+  ;
+
+old_declarations:
+    %empty
+  | old_declarations old_declaration
+  ;
+
+old_declaration:
+    specs { c->declaration = $1; } old_declarators ';'
+  ;
+
+old_declarators:
+    declarator { declare_old_parameter(c, c->declaration, $1, @1); }
+  | old_declarators ',' declarator { declare_old_parameter(c, c->declaration, $3, @3); }
   ;
 
 static_assertion:
-    STATIC_ASSERT '(' conditional assertion_message ')' ';' {
+    STATIC_ASSERT '(' conditional ',' string_list ')' ';' {
       bool value;
-      if (!constant_truth(c, $3, &value))
+      if (!integer_constant_operands(c, $3) || !constant_truth(c, $3, &value))
         error(c, @3, "static assertion requires an integer constant expression");
       else if (!value)
-        error(c, @3, "static assertion failed");
+        error(c, @3, "static assertion failed: %s", assertion_text(c, $5));
     }
-  ;
-
-assertion_message:
-    %empty {
-      if (c->dialect.standard < C23)
-        extension(c, @$, "static assertion without a message");
-    }
-  | ',' string_list
   ;
 
 declaration_head:
@@ -144,7 +200,6 @@ declaration:
     declaration_head init_declarators ';' { $$ = $2; }
   | declaration_head ';' {
       Specs specs = $1;
-      specs.flags &= ~(unsigned)S_ENUM_FORWARD;
       if (specs.has_alignas)
         warning(c, @1, "_Alignas has no effect in an empty declaration");
       $$ = type_declaration(c, specs, @1);
@@ -162,7 +217,7 @@ declared:
   ;
 
 initialized:
-    declared
+    declared { $$ = $1; finish_declaration(c, $$); }
   | declared '=' initializer { $$ = $1; set_initializer(c, $$, $3); }
   ;
 
@@ -174,11 +229,6 @@ initializer:
 braced_list:
     '{' initializer_list '}' { $$ = $2; }
   | '{' initializer_list ',' '}' { $$ = $2; }
-  | '{' '}' {
-      if (c->dialect.standard < C23)
-        error(c, @1, "empty initializer requires C23");
-      $$ = (Nodes){0};
-    }
   ;
 
 initializer_list:
@@ -208,33 +258,27 @@ array_designator:
   ;
 
 specs:
-    mods builtin_list { $$ = combine_specs($1, $2); }
+    mods builtin_list { $$ = combine_specs(c, $1, $2, @2); }
   | mods TYPE_NAME mods {
-      $$ = combine_specs($1, $3);
+      $$ = combine_specs(c, $1, $3, @3);
       $$.type = reference_typedef(c, $2);
+      $$.typedef_name_specifier = true;
     }
-  | mods record mods { $$ = combine_specs($1, $3); $$.type = $2; }
-  | mods enum_spec mods { $$ = combine_specs(combine_specs($1, $2), $3); }
-  | mods typeof_spec mods { $$ = combine_specs($1, $3); $$.type = $2; }
-  | mods atomic_spec mods { $$ = combine_specs($1, $3); $$.type = $2; }
+  | mods record mods { $$ = combine_specs(c, combine_specs(c, $1, $2, @2), $3, @3); }
+  | mods enum_spec mods { $$ = combine_specs(c, combine_specs(c, $1, $2, @2), $3, @3); }
+  | mods atomic_spec mods {
+      $$ = combine_specs(c, combine_specs(c, $1, $2, @2), $3, @3);
+    }
+  ;
+
+atomic_intro:
+    ATOMIC_TYPE '(' { $$ = c->tag_declarations; }
   ;
 
 atomic_spec:
-    ATOMIC_TYPE '(' type_name ')' { $$ = atomic_type(c, $3, @1); }
-  ;
-
-typeof_spec:
-    TYPEOF unevaluated_operand '(' type_name ')' {
-      $$ = $4;
-    }
-  | TYPEOF unevaluated_operand '(' expression ')' {
-      $$ = typeof_expression(c, $4, false);
-    }
-  | TYPEOF_UNQUAL unevaluated_operand '(' type_name ')' {
-      $$ = unqualified_type(c, $4);
-    }
-  | TYPEOF_UNQUAL unevaluated_operand '(' expression ')' {
-      $$ = typeof_expression(c, $4, true);
+    atomic_intro type_name ')' {
+      $$ = (Specs){.type = atomic_type(c, ordinary_type_name(c, $2, @2), @1), .atomic_type_specifier = true,
+                   .atomic_declares_tag = c->tag_declarations != $1};
     }
   ;
 
@@ -244,30 +288,27 @@ unevaluated_operand:
 
 mods:
     %empty %prec PREFER_TYPE { $$ = (Specs){0}; }
-  | mods mod { $$ = combine_specs($1, $2); }
+  | mods mod { $$ = combine_specs(c, $1, $2, @2); }
   ;
 
 mod:
     mod_flags { $$ = (Specs){.flags = $1}; }
   | alignas_spec
-  | NORETURN {
-      if (c->dialect.standard < C11)
-        extension(c, @1, "_Noreturn");
-      $$ = (Specs){.noreturn_specifier = true};
-    }
+  | NORETURN { $$ = (Specs){.noreturn_specifier = true}; }
+  ;
+
+alignment_intro:
+    ALIGNAS '(' { $$ = c->tag_declarations; }
   ;
 
 alignas_spec:
-    ALIGNAS '(' type_name ')' {
-      if (c->dialect.standard < C11)
-        extension(c, @1, "_Alignas");
-      $$ = (Specs){.has_alignas = true, .iso_alignment =
-                    alignment_value(c, measure(c, $3, true, @3), @3)};
+    alignment_intro type_name ')' {
+      $$ = (Specs){.has_alignas = true, .alignment_declares_tag = c->tag_declarations != $1,
+                   .iso_alignment = alignment_value(c, measure(c, ordinary_type_name(c, $2, @2), true, @2), @2)};
     }
-  | ALIGNAS '(' conditional ')' {
-      if (c->dialect.standard < C11)
-        extension(c, @1, "_Alignas");
-      $$ = (Specs){.has_alignas = true, .iso_alignment = alignment_value(c, $3, @3)};
+  | alignment_intro conditional ')' {
+      $$ = (Specs){.has_alignas = true, .alignment_declares_tag = c->tag_declarations != $1,
+                   .iso_alignment = alignment_value(c, $2, @2)};
     }
   ;
 
@@ -290,7 +331,7 @@ builtin_list:
   | internal_float
   | builtin_list builtin { $$ = merge_specs(c, $1, (Specs){.flags = $2}, @2); }
   | builtin_list internal_float { $$ = merge_specs(c, $1, $2, @2); }
-  | builtin_list mod { $$ = combine_specs($1, $2); }
+  | builtin_list mod { $$ = combine_specs(c, $1, $2, @2); }
   ;
 
 internal_float:
@@ -340,12 +381,18 @@ tag_opt:
 
 record:
     record_intro name {
-      $$ = record_type(c, $1.flags & 1, $2, NULL, @2);
+      $$ = (Specs){.type = record_reference(c, $1.flags & 1, $2, @2),
+                   .record_tag = $2, .record_tag_union = $1.flags & 1};
     }
-  | record_intro tag_opt '{' { record_type(c, $1.flags & 1, $2, NULL, @2); }
-    member_list '}' %prec ENUM_BASE_COMPLETE {
+  | record_intro tag_opt '{' {
+      begin_record_definition(c, $1.flags & 1, $2, @2);
+      $<flags>$ = c->tag_declarations;
+    }
+    member_list '}' {
       Loc loc = @1;
-      $$ = record_type(c, $1.flags & 1, $2, &$5, loc);
+      $$ = (Specs){.type = record_type(c, $1.flags & 1, $2, &$5, loc),
+                   .anonymous_record_specifier = !$2,
+                   .anonymous_record_declares_tag = c->tag_declarations != $<flags>4};
     }
   ;
 
@@ -372,12 +419,12 @@ member_declaration:
     }
   | specs ';' {
       $$ = (Members){0};
-      if ($1.type && $1.type->enumeration) {
-        error(c, @1, "enum declaration does not declare a member");
-      } else {
+      if (!$1.anonymous_record_specifier)
+        error(c, @1, "member without a declarator requires an anonymous struct or union specifier");
+      else
         add_member(c, &$$, $1, NULL, false, @1);
-      }
     }
+  | static_assertion { $$ = (Members){0}; }
   ;
 
 member_declarators:
@@ -396,44 +443,16 @@ member_declarator:
 
 enum_spec:
     ENUM name {
-      $$ = (Specs){.type = enum_type(c, $2, NULL, false, @2)};
+      $$ = (Specs){.type = enum_type(c, $2, false, @2), .enum_reference = true};
     }
-  | ENUM name enum_base {
-      $$ = (Specs){.flags = S_ENUM_FORWARD, .type = enum_type(c, $2, $3, false, @2)};
-    }
-  | enum_definition_head enumerators optional_comma '}' %prec ENUM_BASE_COMPLETE {
+  | enum_definition_head enumerators optional_comma '}' {
       $$ = (Specs){.type = end_enum(c)};
     }
   ;
 
 enum_definition_head:
-    ENUM '{' { begin_enum(c, NULL, NULL, @1); }
-  | ENUM name '{' { begin_enum(c, $2, NULL, @1); }
-  | ENUM enum_base '{' { begin_enum(c, NULL, $2, @1); }
-  | ENUM name enum_base '{' { begin_enum(c, $2, $3, @1); }
-  ;
-
-enum_base:
-    ENUM_BASE_COLON quals enum_storage_type quals %prec ENUM_BASE_COMPLETE {
-      if (c->dialect.standard < C23)
-        extension(c, @1, "fixed enum underlying type");
-      $$ = spec_type(c, (Specs){.flags = $2 | $4, .type = $3}, @3);
-    }
-  ;
-
-enum_storage_type:
-    enum_scalar %prec ENUM_BASE_COMPLETE { $$ = spec_type(c, (Specs){.flags = $1}, @1); }
-  | internal_float { $$ = $1.type; }
-  | TYPE_NAME { $$ = reference_typedef(c, $1); }
-  | typeof_spec
-  | atomic_spec
-  | ENUM name { $$ = enum_type(c, $2, NULL, false, @2); }
-  ;
-
-enum_scalar:
-    builtin { $$ = $1; }
-  | enum_scalar builtin { $$ = merge_specs(c, (Specs){.flags = $1}, (Specs){.flags = $2}, @2).flags; }
-  | enum_scalar qualifier { $$ = $1 | $2; }
+    ENUM '{' { begin_enum(c, NULL, @1); }
+  | ENUM name '{' { begin_enum(c, $2, @1); }
   ;
 
 optional_comma:
@@ -489,6 +508,9 @@ direct_declarator:
   | '(' declarator ')' { $$ = $2; }
   | direct_declarator brackets { $$ = $2; $$->inner = $1; }
   | direct_declarator function_parameters { $$ = $2; $$->inner = $1; }
+  | direct_declarator '(' parameter_scope old_identifier_list ')' {
+      $$ = finish_parameters(c, $4); $$->inner = $1;
+    }
   ;
 
 function_parameters:
@@ -503,6 +525,14 @@ parameters:
     %empty { $$ = decl(c, D_FUNCTION, NULL, @$); }
   | parameter_list
   | parameter_list ',' ELLIPSIS { $$ = $1; $$->variadic = true; }
+  ;
+
+old_identifier_list:
+    IDENT {
+      $$ = decl(c, D_FUNCTION, NULL, @1); $$->old_style = true;
+      add_old_parameter(c, $$, $1);
+    }
+  | old_identifier_list ',' IDENT { $$ = $1; add_old_parameter(c, $$, $3); }
   ;
 
 parameter_list:
@@ -546,7 +576,7 @@ direct_abstract:
   ;
 
 brackets:
-    '[' quals expression_opt ']' {
+    '[' quals assignment_opt ']' {
       $$ = decl(c, D_ARRAY, NULL, @1);
       $$->bound = $3; $$->qualifiers = $2;
     }
@@ -554,7 +584,7 @@ brackets:
       if ($2 && $4)
         error(c, @3, "array parameter qualifiers must be on one side of static");
       $$ = decl(c, D_ARRAY, NULL, @1);
-      $$->bound = $5; $$->qualifiers = $2 | $4;
+      $$->bound = $5; $$->qualifiers = $2 | $4; $$->array_static = true;
     }
   | '[' quals '*' ']' {
       $$ = decl(c, D_ARRAY, NULL, @1); $$->array_star = true;
@@ -564,18 +594,18 @@ brackets:
 
 type_name:
     specs abstract_opt {
-      if ($1.has_alignas)
-        error(c, @1, "_Alignas is not permitted in a type name");
       if ($1.noreturn_specifier)
         error(c, @1, "_Noreturn is not permitted in a type name");
-      $$ = declaration_type(c, $1, $2, @1);
+      if ($1.flags & (S_TYPEDEF | S_EXTERN | S_STATIC | S_AUTO | S_REGISTER | S_THREAD | S_INLINE))
+        error(c, @1, "storage class or function specifier is not permitted in a type name");
+      $$ = (ParsedTypeName){declaration_type(c, $1, $2, @1), $1.iso_alignment, $1.has_alignas};
     }
   ;
 
 compound:
     '{' { if (c->function_body) c->function_body = false; else enter_scope(c); }
     block_items '}' {
-      $$ = node(c, N_BLOCK, @1, NULL, NULL); $$->list = $3; leave_scope(c);
+      $$ = node(c, N_BLOCK, @1, NULL, NULL); $$->list = $3; LEAVE_SCOPE();
     }
   ;
 
@@ -592,31 +622,53 @@ block_item:
 
 for_init:
     expression_opt ';' { $$ = node(c, N_EXPR, @1, $1, NULL); }
-  | declaration
+  | declaration { check_for_declaration(c, @1); $$ = $1; }
+  | static_assertion { check_for_declaration(c, @1); $$ = NULL; }
   ;
 
 statement:
     statement_body
   ;
 
+scoped_statement:
+    { enter_scope(c); } statement {
+      LEAVE_SCOPE();
+      $$ = node(c, N_BLOCK, @2, NULL, NULL); PUSH(c, $$->list, $2);
+    }
+  ;
+
+if_head:
+    IF { enter_scope(c); } '(' expression ')' { $$ = $4; }
+  ;
+
+while_head:
+    WHILE { enter_scope(c); } '(' expression ')' { $$ = $4; }
+  ;
+
+switch_head:
+    SWITCH { enter_scope(c); } '(' expression ')' { $$ = $4; }
+  ;
+
 statement_body:
     compound
   | expression_opt ';' { $$ = node(c, N_EXPR, @1, $1, NULL); }
   | RETURN expression_opt ';' { $$ = node(c, N_RETURN, @1, check_return(c, $2, @1), NULL); }
-  | IF '(' expression ')' statement %prec IF_WITHOUT_ELSE {
-      $$ = node(c, N_IF, @1, $3, $5);
+  | if_head scoped_statement %prec IF_WITHOUT_ELSE {
+      $$ = node(c, N_IF, @1, $1, $2); LEAVE_SCOPE();
     }
-  | IF '(' expression ')' statement ELSE statement {
-      $$ = node(c, N_IF, @1, $3, $5); $$->third = $7;
+  | if_head scoped_statement ELSE scoped_statement {
+      $$ = node(c, N_IF, @1, $1, $2); $$->third = $4; LEAVE_SCOPE();
     }
-  | WHILE '(' expression ')' statement { $$ = node(c, N_LOOP, @1, $3, $5); }
-  | DO statement WHILE '(' expression ')' ';' { $$ = node(c, N_DO, @1, $5, $2); }
-  | FOR '(' { enter_scope(c); } for_init expression_opt ';' expression_opt ')' statement {
+  | while_head scoped_statement { $$ = node(c, N_LOOP, @1, $1, $2); LEAVE_SCOPE(); }
+  | DO { enter_scope(c); } scoped_statement WHILE '(' expression ')' ';' {
+      $$ = node(c, N_DO, @1, $6, $3); LEAVE_SCOPE();
+    }
+  | FOR '(' { enter_scope(c); } for_init expression_opt ';' expression_opt ')' scoped_statement {
       $$ = node(c, N_LOOP, @1, $5, $9); $$->third = $7; $$->fourth = $4;
-      leave_scope(c);
+      LEAVE_SCOPE();
     }
-  | SWITCH '(' expression ')' statement {
-      $$ = node(c, N_SWITCH, @1, $3, $5);
+  | switch_head scoped_statement {
+      $$ = node(c, N_SWITCH, @1, $1, $2); LEAVE_SCOPE();
     }
   | CASE conditional ':' statement { $$ = node(c, N_CASE, @1, $2, $4); }
   | DEFAULT ':' statement { $$ = node(c, N_DEFAULT, @1, NULL, $3); }
@@ -629,6 +681,11 @@ statement_body:
 expression_opt:
     %empty { $$ = NULL; }
   | expression
+  ;
+
+assignment_opt:
+    %empty { $$ = NULL; }
+  | assignment
   ;
 
 expression:
@@ -713,7 +770,7 @@ multiplicative:
 
 cast:
     unary
-  | '(' type_name ')' cast { $$ = cast_expression(c, $4, $2, @1); }
+  | '(' type_name ')' cast { $$ = cast_expression(c, $4, ordinary_type_name(c, $2, @2), @1); }
   ;
 
 unary:
@@ -726,10 +783,10 @@ unary:
       $$ = measure_expression(c, $3, @1);
     }
   | SIZEOF unevaluated_operand '(' type_name ')' {
-      $$ = measure_type(c, $4, @1);
+      $$ = measure_type(c, ordinary_type_name(c, $4, @4), @1);
     }
   | ALIGNOF unevaluated_operand '(' type_name ')' {
-      $$ = measure(c, $4, true, @1);
+      $$ = measure(c, ordinary_type_name(c, $4, @4), true, @1);
 
     }
   ;
@@ -741,7 +798,7 @@ unary_op:
 
 postfix:
     primary
-  | '(' type_name ')' braced_list { $$ = compound_literal(c, $2, $4, @1); }
+  | '(' type_name ')' braced_list { $$ = compound_literal(c, $2.type, $2.alignment, $4, @1); }
   | postfix '[' expression ']' { $$ = subscript(c, $1, $3, @2); }
   | postfix '(' arguments_opt ')' { $$ = call(c, $1, $3, @2); }
   | postfix '.' name { $$ = field(c, $1, $3, false, @3); }
@@ -762,8 +819,6 @@ arguments:
 
 primary:
     IDENT { $$ = reference(c, $1.text, @1); }
-  | TRUE_LITERAL { $$ = integer(c, @1, 1, spec_type(c, (Specs){.flags = S_BOOL}, @1)); }
-  | FALSE_LITERAL { $$ = integer(c, @1, 0, spec_type(c, (Specs){.flags = S_BOOL}, @1)); }
   | NUMBER_TOKEN { $$ = literal(c, $1); }
   | NAN_LITERAL {
       $$ = node(c, N_FLOAT, @1, NULL, NULL);
@@ -771,12 +826,13 @@ primary:
       $$->integer = 0x7fc00000u;
       $$->flags = FLOAT_BITS_LITERAL;
     }
+  | COMPLEX_UNIT { $$ = complex_unit(c, @1); }
   | CHAR_TOKEN { $$ = literal(c, $1); }
   | string_list
   | '(' expression ')' { $$ = $2; }
   | GENERIC '(' generic_control ',' generic_associations ')' { $$ = generic_selection(c, $3, $5, @1); }
-  | VA_ARG '(' assignment ',' type_name ')' { $$ = va_argument(c, $3, $5, @1); }
-  | OFFSETOF '(' type_name ',' offset_path ')' { $$ = member_offset(c, $3, $5, @1); }
+  | VA_ARG '(' assignment ',' type_name ')' { $$ = va_argument(c, $3, ordinary_type_name(c, $5, @5), @1); }
+  | OFFSETOF '(' type_name ',' offset_path ')' { $$ = member_offset(c, ordinary_type_name(c, $3, @3), $5, @1); }
   | COMPLEX_BUILTIN '(' assignment ',' assignment ')' { $$ = complex_builtin(c, $3, $5, @1); }
   ;
 
@@ -803,7 +859,7 @@ generic_associations:
   ;
 
 generic_association:
-    type_name ':' assignment { $$ = node(c, N_EXPR, @1, $3, NULL); $$->type = $1; }
+    type_name ':' assignment { $$ = node(c, N_EXPR, @1, $3, NULL); $$->type = ordinary_type_name(c, $1, @1); }
   | DEFAULT ':' assignment { $$ = node(c, N_EXPR, @1, $3, NULL); }
   ;
 
@@ -818,83 +874,18 @@ string_tokens:
   ;
 
 %%
-static bool next_token(Context *c, const char *text)
+static int identifier_token(Context *c, Token t)
 {
-    if (c->current < c->tokens.len && equal(c->tokens.data[c->current].text, text)) {
-        c->current++;
-        return true;
+    if (!find_typedef(c, t.text))
+        return IDENT;
+    if (c->current < c->tokens.len && equal(c->tokens.data[c->current].text, ":")) {
+        const char *previous = c->current >= 2 ? c->tokens.data[c->current - 2].text : "";
+        if (equal(previous, ";") || equal(previous, "{") || equal(previous, "}") ||
+            equal(previous, ":") || equal(previous, ")") || equal(previous, "else") ||
+            equal(previous, "do"))
+            return TYPE_LABEL;
     }
-    return false;
-}
-
-static bool enum_base_colon(Context *c)
-{
-    size_t i = c->current;
-    if (!c->enum_tag_context || i >= c->tokens.len || c->tokens.data[i].kind != WORD)
-        return false;
-    const char *word = c->tokens.data[i].text;
-    if (find_typedef(c, word) || equal(word, "__mcc_float128"))
-        return true;
-    static const char *const type_words[] = {
-        "void", "_Bool", "char", "short", "int", "long", "signed", "unsigned", "float", "double",
-        "const", "volatile", "restrict", "_Atomic", "enum", "struct", "union",
-        "typeof", "typeof_unqual"
-    };
-    for (size_t j = 0; j < sizeof type_words / sizeof *type_words; j++)
-        if (equal(word, type_words[j]))
-            return true;
-    return false;
-}
-
-static bool attribute_arguments(Context *c)
-{
-    unsigned depth = 1;
-    while (depth && c->current < c->tokens.len) {
-        const char *text = c->tokens.data[c->current++].text;
-        if (equal(text, "("))
-            depth++;
-        else if (equal(text, ")"))
-            depth--;
-    }
-    return !depth;
-}
-
-static bool attributes(Context *c, Loc loc)
-{
-    size_t start = c->current - 2;
-    while (c->current < c->tokens.len && !next_token(c, "]")) {
-        if (next_token(c, ","))
-            continue;
-        Token attr = c->tokens.data[c->current++];
-        const char *namespace = NULL;
-        if (next_token(c, ":")) {
-            if (!next_token(c, ":") || c->current >= c->tokens.len ||
-                c->tokens.data[c->current].kind != WORD) {
-                error(c, attr.loc, "expected a scoped attribute name");
-                return false;
-            }
-            namespace = attr.text;
-            attr = c->tokens.data[c->current++];
-        }
-        if (attr.kind != WORD) {
-            error(c, attr.loc, "expected an attribute name");
-            return false;
-        }
-        const char *name = namespace ? format(c, "%s::%s", namespace, attr.text) : attr.text;
-        warning(c, attr.loc, "unknown attribute '%s' ignored", name);
-        if (next_token(c, "(") && !attribute_arguments(c)) {
-            error(c, attr.loc, "unterminated attribute '%s'", name);
-            return false;
-        }
-    }
-    if (!next_token(c, "]")) {
-        error(c, loc, "expected ']' after attribute list");
-        return false;
-    }
-    for (size_t i = start; i < c->current; i++)
-        c->tokens.data[i].kind = SKIPPED;
-    c->current = start;
-    return true;
+    return TYPE_NAME;
 }
 
 static int read_token(YYSTYPE *value, Loc *loc, Context *c)
@@ -904,20 +895,8 @@ static int read_token(YYSTYPE *value, Loc *loc, Context *c)
         if (c->current >= c->tokens.len)
             return 0;
         t = c->tokens.data[c->current++];
-        if (t.kind == SKIPPED)
-            continue;
-        if (t.kind == PRAGMA_UNKNOWN) {
-            continue;
-        }
-        bool bracketed = equal(t.text, "[") && next_token(c, "[");
-        if (!bracketed)
+        if (t.kind != PRAGMA_UNKNOWN)
             break;
-        if (c->dialect.standard < C23)
-            extension(c, t.loc, "bracketed attribute");
-        if (!attributes(c, t.loc)) {
-            *loc = t.loc;
-            return YYerror;
-        }
     }
     *loc = t.loc;
     if (t.macro_origin && t.macro_system_header)
@@ -929,6 +908,8 @@ static int read_token(YYSTYPE *value, Loc *loc, Context *c)
     if (t.kind == WORD) {
         if (equal(t.text, "__mcc_nan"))
             return NAN_LITERAL;
+        if (equal(t.text, "__mcc_complex_i"))
+            return COMPLEX_UNIT;
         if (equal(t.text, "__mcc_float128"))
             return INTERNAL_FLOAT128;
         if (equal(t.text, "_Atomic"))
@@ -940,15 +921,6 @@ static int read_token(YYSTYPE *value, Loc *loc, Context *c)
         case BUILTIN_COMPLEX: return COMPLEX_BUILTIN;
         default: break;
         }
-    }
-    if (c->dialect.standard >= C23) {
-        if (equal(t.text, "bool")) return BOOL;
-        if (equal(t.text, "alignof")) return ALIGNOF;
-        if (equal(t.text, "static_assert")) return STATIC_ASSERT;
-        if (equal(t.text, "thread_local")) return THREAD_LOCAL;
-        if (equal(t.text, "typeof_unqual")) return TYPEOF_UNQUAL;
-        if (equal(t.text, "true")) return TRUE_LITERAL;
-        if (equal(t.text, "false")) return FALSE_LITERAL;
     }
     static const struct { const char *name; int code; } words[] = {
         {"void", VOID}, {"_Bool", BOOL}, {"char", CHAR}, {"short", SHORT},
@@ -965,7 +937,6 @@ static int read_token(YYSTYPE *value, Loc *loc, Context *c)
         {"switch", SWITCH}, {"case", CASE}, {"default", DEFAULT}, {"goto", GOTO},
         {"sizeof", SIZEOF}, {"_Alignas", ALIGNAS}, {"_Alignof", ALIGNOF}, {"_Static_assert", STATIC_ASSERT},
         {"_Generic", GENERIC},
-        {"typeof", TYPEOF},
         {"++", INC}, {"--", DEC}, {"->", ARROW}, {"&&", AND}, {"||", OR},
         {"<<", SHL}, {">>", SHR}, {"==", EQ}, {"!=", NE}, {"<=", LE}, {">=", GE},
         {"...", ELLIPSIS}, {"+=", ADD_ASSIGN}, {"-=", SUB_ASSIGN}, {"*=", MUL_ASSIGN},
@@ -973,27 +944,10 @@ static int read_token(YYSTYPE *value, Loc *loc, Context *c)
         {"&=", AND_ASSIGN}, {"^=", XOR_ASSIGN}, {"|=", OR_ASSIGN},
     };
     for (size_t i = 0; i < sizeof words / sizeof *words; i++)
-        if (equal(t.text, words[i].name)) {
-            if (equal(t.text, "inline") && c->dialect.standard == C90)
-                break;
-            if (equal(t.text, "typeof") && c->dialect.standard < C23)
-                return find_typedef(c, t.text) ? TYPE_NAME : IDENT;
+        if (equal(t.text, words[i].name))
             return words[i].code;
-        }
-    if (t.kind == WORD) {
-        if (!find_typedef(c, t.text))
-            return IDENT;
-        if (c->current < c->tokens.len && equal(c->tokens.data[c->current].text, ":")) {
-            const char *previous = c->current >= 2 ? c->tokens.data[c->current - 2].text : "";
-            if (equal(previous, ";") || equal(previous, "{") || equal(previous, "}") ||
-                equal(previous, ":") || equal(previous, ")") || equal(previous, "else") ||
-                equal(previous, "do"))
-                return TYPE_LABEL;
-        }
-        return TYPE_NAME;
-    }
-    if (equal(t.text, ":") && enum_base_colon(c))
-        return ENUM_BASE_COLON;
+    if (t.kind == WORD)
+        return identifier_token(c, t);
     if (t.kind == PUNCT && !t.text[1])
         return (unsigned char)t.text[0];
     error(c, t.loc, "unexpected token '%s'", t.text);
@@ -1002,14 +956,7 @@ static int read_token(YYSTYPE *value, Loc *loc, Context *c)
 
 static int yylex(YYSTYPE *value, Loc *loc, Context *c)
 {
-    int code = read_token(value, loc, c);
-    if (code == ENUM)
-        c->enum_tag_context = 1;
-    else if (c->enum_tag_context == 1 && (code == IDENT || code == TYPE_NAME || code == TYPE_LABEL))
-        c->enum_tag_context = 2;
-    else
-        c->enum_tag_context = 0;
-    return code;
+    return read_token(value, loc, c);
 }
 
 bool parse(Context *c, Tokens tokens)

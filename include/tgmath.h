@@ -74,7 +74,6 @@
 #define remainder(x, y) __MCC_TG_REAL(__MCC_TG_VALUE(x) + __MCC_TG_VALUE(y), remainder)(x, y)
 #define frexp(x, y) __MCC_TG_REAL(__MCC_TG_VALUE(x), frexp)(x, y)
 #define ldexp(x, y) __MCC_TG_REAL(__MCC_TG_VALUE(x), ldexp)(x, y)
-#define modf(x, y) __MCC_TG_REAL(__MCC_TG_VALUE(x), modf)(x, y)
 #define nexttoward(x, y) __MCC_TG_REAL(__MCC_TG_VALUE(x), nexttoward)(x, y)
 #define scalbn(x, y) __MCC_TG_REAL(__MCC_TG_VALUE(x), scalbn)(x, y)
 #define scalbln(x, y) __MCC_TG_REAL(__MCC_TG_VALUE(x), scalbln)(x, y)

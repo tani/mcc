@@ -64,8 +64,6 @@ static bool classify_parts(Type *t, size_t offset, Abi *abi)
             abi->part[part + 1] = merge_class(abi->part[part + 1], ABI_SSE_UP);
         else if (kind == ABI_X87)
             abi->part[part + 1] = merge_class(abi->part[part + 1], ABI_X87_UP);
-        else if (integer128(t))
-            abi->part[part + 1] = merge_class(abi->part[part + 1], ABI_GP);
     }
     return true;
 }
@@ -179,7 +177,7 @@ static bool extended(Type *t)
 
 static bool wide_scalar(Type *t)
 {
-    return t->size == 16 && (t->kind == TY_FLOAT || integer128(t));
+    return t->size == 16 && t->kind == TY_FLOAT;
 }
 
 static char fp_suffix(Type *t)
@@ -490,27 +488,7 @@ static void cast_instruction(Emitter *e, Inst *in)
 {
     Type *from = in->source_type, *to = in->type;
     FILE *out = e->out;
-    if (integer128(from) || integer128(to)) {
-        if (from->kind == TY_FLOAT || to->kind == TY_FLOAT) {
-            error(e->context, in->loc, "128-bit integer and floating point conversion is unsupported");
-            return;
-        }
-        slot_load(e, in->a, "%rax");
-        if (integer128(to)) {
-            if (integer128(from))
-                fprintf(out, "\tmovq -%zu(%%rbp), %%rdx\n", e->offsets[in->a] - 8);
-            else if (from->uns)
-                fputs("\txorl %edx, %edx\n", out);
-            else
-                fputs("\tmovq %rax, %rdx\n\tsarq $63, %rdx\n", out);
-            slot_high_store(e, in->dest, "%rdx");
-        } else {
-            if (to->kind == TY_BOOL)
-                fprintf(out, "\torq -%zu(%%rbp), %%rax\n", e->offsets[in->a] - 8);
-            normalize(out, to);
-        }
-        slot_store(e, in->dest, "%rax");
-    } else if (from->kind == TY_FLOAT) {
+    if (from->kind == TY_FLOAT) {
         if (to->kind == TY_FLOAT) {
             x87_load(e, from, in->a);
             x87_store(e, to, in->dest);
@@ -724,7 +702,7 @@ static void call_instruction(Emitter *e, Inst *in)
     if (address_value(in->type)) {
         slot_load(e, in->dest, "%r10");
         register_value(out, in->type, result, result_regs, 0, "%r10", 0, false);
-    } else if (in->type->kind == TY_FLOAT || integer128(in->type)) {
+    } else if (in->type->kind == TY_FLOAT) {
         register_value(out, in->type, result, result_regs, 0,
                        "%rbp", -(ptrdiff_t)e->offsets[in->dest], false);
     } else {
@@ -751,7 +729,7 @@ static void return_value(Emitter *e, Inst *in, Type *t)
         } else if (address_value(t)) {
             slot_load(e, in->a, "%r10");
             register_value(out, t, classify(t), result_regs, 0, "%r10", 0, true);
-        } else if (t->kind == TY_FLOAT || integer128(t)) {
+        } else if (t->kind == TY_FLOAT) {
             register_value(out, t, classify(t), result_regs, 0,
                            "%rbp", -(ptrdiff_t)e->offsets[in->a], true);
         } else {

@@ -26,30 +26,17 @@ typedef struct Macro Macro;
 typedef struct Hide Hide;
 typedef struct EnumDefinition EnumDefinition;
 
-typedef enum { C90, C99, C11, C17, C23, C2Y } CStandard;
-typedef enum { PEDANTIC_OFF, PEDANTIC_WARN, PEDANTIC_ERROR } Pedantic;
-typedef enum {
-    WARNING_NONE, WARNING_PEDANTIC
-} WarningKind;
-typedef enum { DIAG_IGNORED, DIAG_WARNING, DIAG_ERROR } DiagnosticLevel;
-
-typedef struct {
-    CStandard standard;
-    Pedantic pedantic;
-} Dialect;
-
 typedef enum {
     BUILTIN_NONE, BUILTIN_VA_ARG, BUILTIN_VA_START, BUILTIN_VA_END, BUILTIN_VA_COPY,
     BUILTIN_OFFSETOF, BUILTIN_COMPLEX,
     BUILTIN_ATOMIC
 } Builtin;
 typedef enum {
-    WORD, NUMBER, STRING, CHARACTER, PUNCT, NEWLINE, SKIPPED,
-    PRAGMA_UNKNOWN
+    WORD, NUMBER, STRING, CHARACTER, PUNCT, OTHER, HEADER_NAME, NEWLINE, PRAGMA_UNKNOWN
 } TokenKind;
 typedef struct {
     TokenKind kind;
-    const char *text;
+    const char *text, *spelling, *space_text;
     Loc loc;
     bool space, macro_origin, macro_system_header;
     const Hide *hide;
@@ -78,7 +65,7 @@ typedef struct {
     Symbol *parameter;
     size_t offset;
     unsigned bit, width, requested_alignment;
-    bool bit_field;
+    bool bit_field, old_declared;
 } Member;
 
 typedef VECTOR(Member) Members;
@@ -87,10 +74,10 @@ struct Type {
     unsigned size, align, rank, qualifiers, nonatomic_align;
     bool uns, variadic, prototype, complete;
     bool plain_char, variable_size, array_star, private_quad;
-    bool enumeration, fixed_enum, enum_defined;
+    bool enumeration, enum_defined;
     Type *base;
     Type *qualified_next;
-    Node *variable_bound, *typeof_operand;
+    Node *variable_bound;
     Symbol *runtime_size;
     Scope *parameter_scope;
     size_t length;
@@ -100,11 +87,6 @@ struct Type {
 static inline bool integer_type(const Type *t)
 {
     return t && (t->kind == TY_INT || t->kind == TY_BOOL);
-}
-
-static inline bool integer128(Type *t)
-{
-    return t->kind == TY_INT && t->size == 16;
 }
 
 typedef struct {
@@ -131,7 +113,7 @@ struct Decl {
     Node *bit_width;
     Members params;
     Scope *parameter_scope;
-    bool variadic, prototype, array_star;
+    bool variadic, prototype, array_star, array_static, old_style;
     unsigned qualifiers;
 };
 
@@ -143,15 +125,18 @@ enum {
     S_STATIC = 1u << 14, S_AUTO = 1u << 15, S_REGISTER = 1u << 16, S_THREAD = 1u << 17,
     S_VOLATILE = 1u << 19, S_RESTRICT = 1u << 20,
     S_ATOMIC = 1u << 21, S_INLINE = 1u << 22,
-    S_ENUM_FORWARD = 1u << 24, S_COMPLEX = 1u << 26,
+    S_COMPLEX = 1u << 26,
     S_QUALIFIERS = S_CONST | S_VOLATILE | S_RESTRICT | S_ATOMIC
 };
 
 typedef struct {
     unsigned flags;
     Type *type;
+    const char *record_tag;
     unsigned iso_alignment;
-    bool has_alignas, noreturn_specifier;
+    bool has_alignas, noreturn_specifier, anonymous_record_specifier, typedef_name_specifier;
+    bool atomic_type_specifier, atomic_declares_tag, alignment_declares_tag;
+    bool record_tag_union, enum_reference, anonymous_record_declares_tag;
 } Specs;
 
 typedef enum {
@@ -163,9 +148,10 @@ typedef enum {
     N_ATOMIC
 } NodeKind;
 
-enum { DECL_VARIABLY_MODIFIED = 1 };
+enum { DECL_VARIABLY_MODIFIED = 1, DECL_BLOCK_LINKAGE = 2, DECL_INCOMPLETE_INTERNAL = 4 };
 enum { SUBSCRIPT_ARRAY = 1 };
 enum { FLOAT_BITS_LITERAL = 1 };
+enum { INIT_EXPLICIT = 1 };
 
 struct Node {
     NodeKind kind;
@@ -187,19 +173,22 @@ struct Symbol {
     const char *name;
     const char *assembly;
     Loc loc;
-    Type *type;
+    Type *type, *old_definition;
     bool local, internal, defined, tentative, is_typedef, enum_constant, read_only, register_storage;
     bool thread_local_storage;
     bool label_referenced;
     bool has_variable_temporary;
-    bool iso_external, inline_definition, noreturn;
+    bool iso_external, inline_declared, inline_definition, noreturn;
+    bool discardable_inline, reachable;
+    Loc inline_static_loc, inline_reference_loc;
+    const char *inline_static_name, *inline_reference_name;
     unsigned alignment;
-    Integer128 enum_value;
+    int enum_value;
     size_t slot;
     const unsigned char *bytes;
     size_t byte_count;
     Node *init, *body;
-    Symbol *owner;
+    Symbol *owner, *linkage;
     Symbols locals, params, labels;
     Nodes parameter_bounds;
     Symbol *function_name;
@@ -216,10 +205,10 @@ struct Context {
     const char *program;
     Scope *scope;
     Macro *macros;
-    bool warnings_as_errors, suppress_warnings, syntax_only;
-    Dialect dialect;
+    bool warnings_as_errors, suppress_warnings, pedantic, pedantic_errors;
+    bool syntax_only, checking_static_initializer;
     bool failed;
-    unsigned errors, unique;
+    unsigned errors, unique, tag_declarations;
     Strings includes, system_includes, macro_options;
     const char *include_path;
     bool in_system_header;
@@ -227,7 +216,6 @@ struct Context {
     bool freestanding;
     Tokens tokens;
     size_t current;
-    unsigned enum_tag_context;
     Symbols globals;
     Symbol *function;
     EnumDefinition *enumeration;
@@ -235,6 +223,7 @@ struct Context {
     const char *date_macro, *time_macro;
     bool function_body;
     Specs declaration;
+    Decl *old_function;
     const char *input;
 };
 
@@ -246,28 +235,22 @@ static inline bool suppress_system_diagnostic(Loc loc)
 void *alloc(Context *, size_t);
 void *grow(Context *, const void *, size_t *, size_t);
 char *copy(Context *, const char *, size_t);
-#if defined(__GNUC__)
-__attribute__((__format__(__printf__, 2, 3)))
-#endif
 char *format(Context *, const char *, ...);
 void release(Context *);
-#if defined(__GNUC__)
-__attribute__((__format__(__printf__, 3, 4)))
-#endif
 void error(Context *, Loc, const char *, ...);
-void extension(Context *, Loc, const char *);
-#if defined(__GNUC__)
-__attribute__((__format__(__printf__, 3, 4)))
-#endif
 void warning(Context *, Loc, const char *, ...);
-#if defined(__GNUC__)
-__attribute__((__format__(__printf__, 4, 5)))
-#endif
-void warning_at(Context *, WarningKind, Loc, const char *, ...);
 size_t align_to(size_t, size_t);
-bool equal(const char *, const char *);
+static inline bool equal(const char *a, const char *b)
+{
+    while (*a && *a == *b) {
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
 
 bool scan(Context *, const char *, const char *, size_t, Tokens *);
+bool scan_phase3(Context *, const char *, const char *, size_t, Tokens *);
 bool preprocess(Context *, const char *, FILE *, Tokens *);
 void write_tokens(Context *, FILE *, Tokens, bool);
 bool parse(Context *, Tokens);
@@ -281,29 +264,36 @@ Type *pointer(Context *, Type *);
 Type *spec_type(Context *, Specs, Loc);
 Type *declaration_type(Context *, Specs, Decl *, Loc);
 Type *atomic_type(Context *, Type *, Loc);
-Type *apply_decl(Context *, Type *, Decl *);
 Specs merge_specs(Context *, Specs, Specs, Loc);
 Decl *decl(Context *, DeclKind, Decl *, Loc);
 Decl *decl_name(Decl *);
 void enter_scope(Context *);
 void leave_scope(Context *);
+void check_for_declaration(Context *, Loc);
 void enter_parameter_scope(Context *);
 Decl *finish_parameters(Context *, Decl *);
 void add_parameter(Context *, Decl *, Specs, Decl *, Loc);
+void add_old_parameter(Context *, Decl *, Token);
+void begin_old_parameters(Context *, Specs, Decl *, Loc);
+void declare_old_parameter(Context *, Specs, Decl *, Loc);
+void finish_old_parameters(Context *);
 Type *find_typedef(Context *, const char *);
 Type *reference_typedef(Context *, Token);
 Node *node(Context *, NodeKind, Loc, Node *, Node *);
 Node *integer(Context *, Loc, uint64_t, Type *);
 Node *literal(Context *, Token);
 Node *strings(Context *, Tokens);
+size_t decode_string_literal(Context *, Token, unsigned, unsigned char *);
 Node *reference(Context *, const char *, Loc);
 Node *unary(Context *, int, Node *, Loc);
 Node *complex_builtin(Context *, Node *, Node *, Loc);
+Node *complex_unit(Context *, Loc);
 Node *constant_component(Context *, Node *, bool);
 Node *subscript(Context *, Node *, Node *, Loc);
 Node *binary(Context *, int, Node *, Node *, Loc);
 Node *assign(Context *, int, Node *, Node *, bool, Loc);
 Node *convert(Context *, Node *, Type *, Loc);
+Node *integer_promote(Context *, Node *);
 Node *cast_expression(Context *, Node *, Type *, Loc);
 Node *conditional(Context *, Node *, Node *, Node *, Loc);
 Node *comma_expression(Context *, Node *, Node *, Loc);
@@ -312,20 +302,21 @@ Node *field(Context *, Node *, const char *, bool, Loc);
 Node *measure(Context *, Type *, bool, Loc);
 Node *measure_expression(Context *, Node *, Loc);
 Node *measure_type(Context *, Type *, Loc);
-Type *typeof_expression(Context *, Node *, bool);
 Node *decay(Context *, Node *);
 Node *check_return(Context *, Node *, Loc);
+bool integer_constant_operands(Context *, Node *);
 bool constant_int(Context *, Node *, uint64_t *);
-bool constant_integer(Context *, Node *, Integer128 *);
 bool constant_truth(Context *, Node *, bool *);
-bool wide_operation(int, WideOperation *);
 Type *record_type(Context *, bool, const char *, Members *, Loc);
+Type *record_reference(Context *, bool, const char *, Loc);
+void begin_record_definition(Context *, bool, const char *, Loc);
 Node *type_declaration(Context *, Specs, Loc);
 void add_member(Context *, Members *, Specs, Decl *, bool parameter, Loc);
 unsigned alignment_value(Context *, Node *, Loc);
 Node *declare(Context *, Specs, Decl *, Node *, Loc);
 void set_initializer(Context *, Node *, Node *);
-Node *compound_literal(Context *, Type *, Nodes, Loc);
+void finish_declaration(Context *, Node *);
+Node *compound_literal(Context *, Type *, unsigned, Nodes, Loc);
 Node *generic_selection(Context *, Node *, Nodes, Loc);
 Node *va_argument(Context *, Node *, Type *, Loc);
 Node *member_offset(Context *, Type *, Node *, Loc);
@@ -335,10 +326,11 @@ bool address_constant(Context *, Node *, Symbol **, uint64_t *);
 Node *begin_function(Context *, Specs, Decl *, Loc);
 void end_function(Context *, Node *);
 void define_enumerator(Context *, const char *, Node *, Loc);
-Type *enum_type(Context *, const char *, Type *, bool, Loc);
-void begin_enum(Context *, const char *, Type *, Loc);
+Type *enum_type(Context *, const char *, bool, Loc);
+void begin_enum(Context *, const char *, Loc);
 Type *end_enum(Context *);
 bool scalar(Type *);
+bool expression_lvalue(Node *);
 bool aggregate(Type *);
 static inline bool indexed_elements(Type *t)
 {
@@ -389,6 +381,7 @@ bool real_constant(Context *, Node *, long double *);
 bool quad_constant(Context *, Node *, Integer128 *);
 bool extended_float_bits(Context *, long double, uint64_t bits[2], Loc);
 void emit_static_data(Context *, FILE *, Symbol *);
+void validate_static_initializer(Context *, Type *, Node *);
 bool symbol_may_be_preempted(const Symbol *);
 void emit_function_entry(Context *, FILE *, Symbol *);
 

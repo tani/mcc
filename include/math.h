@@ -4,6 +4,9 @@
 #include <limits.h>
 #include <bits/fp-logb.h>
 
+typedef float float_t;
+typedef double double_t;
+
 #define HUGE_VAL 1e10000
 #define HUGE_VALF 1e10000f
 #define HUGE_VALL 1e10000L
@@ -109,37 +112,48 @@ int __signbitl(long double);
 #define isnan(x) (fpclassify(x) == FP_NAN)
 #define isinf(x) (fpclassify(x) == FP_INFINITE)
 
-/* A function call evaluates each argument once; check NaNs before ordering. */
-#define __MCC_MATH_COMPARE(type, suffix) \
-    static inline int __mcc_isunordered##suffix(type x, type y) { \
+/* Preserve each operand's type until after the quiet NaN check. Converting a
+   signaling NaN to a wider type can itself raise the invalid exception. */
+#define __MCC_MATH_COMPARE(left, right, suffix) \
+    static inline int __mcc_isunordered##suffix(left x, right y) { \
         return isnan(x) | isnan(y); \
     } \
-    static inline int __mcc_isgreater##suffix(type x, type y) { \
+    static inline int __mcc_isgreater##suffix(left x, right y) { \
         return !__mcc_isunordered##suffix(x, y) && x > y; \
     } \
-    static inline int __mcc_isgreaterequal##suffix(type x, type y) { \
+    static inline int __mcc_isgreaterequal##suffix(left x, right y) { \
         return !__mcc_isunordered##suffix(x, y) && x >= y; \
     } \
-    static inline int __mcc_isless##suffix(type x, type y) { \
+    static inline int __mcc_isless##suffix(left x, right y) { \
         return !__mcc_isunordered##suffix(x, y) && x < y; \
     } \
-    static inline int __mcc_islessequal##suffix(type x, type y) { \
+    static inline int __mcc_islessequal##suffix(left x, right y) { \
         return !__mcc_isunordered##suffix(x, y) && x <= y; \
     } \
-    static inline int __mcc_islessgreater##suffix(type x, type y) { \
+    static inline int __mcc_islessgreater##suffix(left x, right y) { \
         return !__mcc_isunordered##suffix(x, y) && x != y; \
     }
 
-__MCC_MATH_COMPARE(float, f)
-__MCC_MATH_COMPARE(double, )
-__MCC_MATH_COMPARE(long double, l)
+__MCC_MATH_COMPARE(float, float, ff)
+__MCC_MATH_COMPARE(float, double, fd)
+__MCC_MATH_COMPARE(float, long double, fl)
+__MCC_MATH_COMPARE(double, float, df)
+__MCC_MATH_COMPARE(double, double, dd)
+__MCC_MATH_COMPARE(double, long double, dl)
+__MCC_MATH_COMPARE(long double, float, lf)
+__MCC_MATH_COMPARE(long double, double, ld)
+__MCC_MATH_COMPARE(long double, long double, ll)
 #undef __MCC_MATH_COMPARE
 
-#define isunordered(x, y) __MCC_MATH_SELECT((x) + (y), __mcc_isunordered)(x, y)
-#define isgreater(x, y) __MCC_MATH_SELECT((x) + (y), __mcc_isgreater)(x, y)
-#define isgreaterequal(x, y) __MCC_MATH_SELECT((x) + (y), __mcc_isgreaterequal)(x, y)
-#define isless(x, y) __MCC_MATH_SELECT((x) + (y), __mcc_isless)(x, y)
-#define islessequal(x, y) __MCC_MATH_SELECT((x) + (y), __mcc_islessequal)(x, y)
-#define islessgreater(x, y) __MCC_MATH_SELECT((x) + (y), __mcc_islessgreater)(x, y)
+#define __MCC_MATH_PAIR(x, y, name) _Generic((x), \
+    float: _Generic((y), float: name##ff, long double: name##fl, default: name##fd), \
+    long double: _Generic((y), float: name##lf, long double: name##ll, default: name##ld), \
+    default: _Generic((y), float: name##df, long double: name##dl, default: name##dd))
+#define isunordered(x, y) __MCC_MATH_PAIR((x), (y), __mcc_isunordered)(x, y)
+#define isgreater(x, y) __MCC_MATH_PAIR((x), (y), __mcc_isgreater)(x, y)
+#define isgreaterequal(x, y) __MCC_MATH_PAIR((x), (y), __mcc_isgreaterequal)(x, y)
+#define isless(x, y) __MCC_MATH_PAIR((x), (y), __mcc_isless)(x, y)
+#define islessequal(x, y) __MCC_MATH_PAIR((x), (y), __mcc_islessequal)(x, y)
+#define islessgreater(x, y) __MCC_MATH_PAIR((x), (y), __mcc_islessgreater)(x, y)
 
 #endif

@@ -60,8 +60,35 @@ bool mas_integer(const char *text, uint64_t *value)
 
 static bool symbol_char(char ch, bool first)
 {
-    return isalpha((unsigned char)ch) || ch == '_' || ch == '.' || ch == '$' ||
+    return (unsigned char)ch >= 0x80 || isalpha((unsigned char)ch) ||
+           ch == '_' || ch == '.' || ch == '$' ||
            (!first && isdigit((unsigned char)ch));
+}
+
+static uint64_t name_hash(const char *name)
+{
+    uint64_t hash = UINT64_C(1469598103934665603);
+    while (*name) {
+        hash ^= (unsigned char)*name++;
+        hash *= UINT64_C(1099511628211);
+    }
+    return hash;
+}
+
+static void rehash_symbols(Assembler *a, size_t capacity)
+{
+    AsmSymbol **table = alloc(a->context, capacity * sizeof *table);
+    for (size_t i = 0; i < capacity; i++)
+        table[i] = NULL;
+    for (size_t i = 0; i < a->symbols.len; i++) {
+        AsmSymbol *s = a->symbols.data[i];
+        size_t slot = (size_t)name_hash(s->name) & (capacity - 1);
+        while (table[slot])
+            slot = (slot + 1) & (capacity - 1);
+        table[slot] = s;
+    }
+    a->symbol_table = table;
+    a->symbol_capacity = capacity;
 }
 
 static AsmSymbol *symbol(Assembler *a, const char *name)
@@ -71,12 +98,17 @@ static AsmSymbol *symbol(Assembler *a, const char *name)
     for (const char *p = name + 1; *p; p++)
         if (!symbol_char(*p, false))
             return NULL;
-    for (size_t i = 0; i < a->symbols.len; i++)
-        if (equal(a->symbols.data[i]->name, name))
-            return a->symbols.data[i];
-
+    if (!a->symbol_capacity || (a->symbols.len + 1) * 2 > a->symbol_capacity)
+        rehash_symbols(a, a->symbol_capacity ? a->symbol_capacity * 2 : 256);
+    size_t slot = (size_t)name_hash(name) & (a->symbol_capacity - 1);
+    while (a->symbol_table[slot]) {
+        if (equal(a->symbol_table[slot]->name, name))
+            return a->symbol_table[slot];
+        slot = (slot + 1) & (a->symbol_capacity - 1);
+    }
     AsmSymbol *s = alloc(a->context, sizeof *s);
     s->name = copy(a->context, name, strlen(name));
+    a->symbol_table[slot] = s;
     PUSH(a->context, a->symbols, s);
     return s;
 }

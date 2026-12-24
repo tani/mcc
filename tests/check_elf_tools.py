@@ -113,7 +113,7 @@ def check_runtime(mld, directory):
     compiler = os.environ.get("MCC_TOOLCHAIN") or "gcc"
     obj = directory / "runtime.o"
     # GCC supplies an independent binary128 ABI caller and DWARF unwind data.
-    subprocess.run([compiler, "-std=gnu11", "-O2", "-frounding-math", "-fexceptions",
+    subprocess.run([compiler, "-std=c11", "-O2", "-frounding-math", "-fexceptions",
                     "-funwind-tables", "-c", source, "-o", obj], check=True)
     output = directory / "runtime"
     command(mld, "-static", "-pthread", "-o", output, obj, "-lm")

@@ -2,7 +2,7 @@
 #define MCC_COMPLEX_H
 
 #define complex _Complex
-#define _Complex_I (__mcc_complex(0.0f, 1.0f))
+#define _Complex_I (__mcc_complex_i)
 #undef I
 #define I _Complex_I
 

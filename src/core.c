@@ -91,66 +91,36 @@ void error(Context *c, Loc loc, const char *fmt, ...)
     fputc('\n', stderr);
 }
 
-static DiagnosticLevel warning_level(Context *c, WarningKind kind, Loc loc)
+static void emit_warning(Context *c, Loc loc, const char *message, va_list args)
 {
     if (c->suppress_warnings || suppress_system_diagnostic(loc))
-        return DIAG_IGNORED;
-    bool pedantic_error = kind == WARNING_PEDANTIC && c->dialect.pedantic == PEDANTIC_ERROR;
-    if (kind == WARNING_PEDANTIC && c->dialect.pedantic == PEDANTIC_OFF)
-        return DIAG_IGNORED;
-    return c->warnings_as_errors || pedantic_error ? DIAG_ERROR : DIAG_WARNING;
-}
-
-static void emit_warning(Context *c, WarningKind kind, Loc loc, const char *message, va_list args)
-{
-    DiagnosticLevel level = warning_level(c, kind, loc);
-    if (level == DIAG_IGNORED)
         return;
-    if (level == DIAG_ERROR) {
+    bool failure = c->warnings_as_errors;
+    if (failure) {
         c->failed = true;
         if (++c->errors > 20)
             return;
     }
-    const char *label = level == DIAG_ERROR ? "error" : "warning";
+    const char *label = failure ? "error" : "warning";
     if (loc.file)
         fprintf(stderr, "%s:%u:%u: %s: ", loc.file, loc.line, loc.column, label);
     else
         fprintf(stderr, "%s: %s: ", c->program ? c->program : "mcc", label);
     vfprintf(stderr, message, args);
-    if (kind != WARNING_NONE)
-        fprintf(stderr, " [-W%spedantic]", level == DIAG_ERROR ? "error=" : "");
     fputc('\n', stderr);
-}
-
-void warning_at(Context *c, WarningKind kind, Loc loc, const char *message, ...)
-{
-    va_list args;
-    va_start(args, message);
-    emit_warning(c, kind, loc, message, args);
-    va_end(args);
 }
 
 void warning(Context *c, Loc loc, const char *message, ...)
 {
     va_list args;
     va_start(args, message);
-    emit_warning(c, WARNING_NONE, loc, message, args);
+    emit_warning(c, loc, message, args);
     va_end(args);
-}
-
-void extension(Context *c, Loc loc, const char *feature)
-{
-    error(c, loc, "%s is not supported", feature);
 }
 
 size_t align_to(size_t number, size_t alignment)
 {
     return (number + alignment - 1) / alignment * alignment;
-}
-
-bool equal(const char *a, const char *b)
-{
-    return strcmp(a, b) == 0;
 }
 
 bool aggregate(Type *t)

@@ -13,12 +13,12 @@ typedef signed long int64_t;
 typedef unsigned long uintptr_t;
 
 #define UINT64_C(n) n ## UL
-#define UINT32_C(n) n ## U
 #define UINT64_MAX UINT64_C(0xffffffffffffffff)
 #define UINT32_MAX 0xffffffffU
 #define INT64_MAX 0x7fffffffffffffffL
 #define INT32_MAX 0x7fffffff
 
-void *memcpy(void *restrict, const void *restrict, size_t);
+void *__mcc_memcpy(void *restrict, const void *restrict, size_t);
+#define memcpy __mcc_memcpy
 
 #endif

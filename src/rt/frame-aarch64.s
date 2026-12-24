@@ -47,6 +47,129 @@ mcc_install_frame:
     br x16
 .size mcc_install_frame, .-mcc_install_frame
 
+# UnwindContext is 680 bytes on AArch64.  Allocate 688 and keep the
+# original LR at offset 680 because unwinding mutates the context.
+.global _Unwind_Backtrace
+.type _Unwind_Backtrace, %function
+_Unwind_Backtrace:
+    mov x11, x0
+    mov x12, x1
+    sub sp, sp, #688
+    mov x4, sp
+    movz x5, #85
+    movz x6, #0
+.Lmcc_backtrace_zero:
+    str x6, [x4], #8
+    subs x5, x5, #1
+    b.ne .Lmcc_backtrace_zero
+    mov x9, sp
+    stp x19, x20, [x9, #152]
+    stp x21, x22, [x9, #168]
+    stp x23, x24, [x9, #184]
+    stp x25, x26, [x9, #200]
+    stp x27, x28, [x9, #216]
+    stp x29, x30, [x9, #232]
+    add x10, sp, #688
+    str x10, [x9, #248]
+    str x30, [x9, #256]
+    str x30, [x9, #680]
+    str d8, [x9, #576]
+    str d9, [x9, #584]
+    str d10, [x9, #592]
+    str d11, [x9, #600]
+    str d12, [x9, #608]
+    str d13, [x9, #616]
+    str d14, [x9, #624]
+    str d15, [x9, #632]
+    mov x0, sp
+    mov x1, x11
+    mov x2, x12
+    bl mcc_unwind_backtrace_worker
+    ldr x30, [sp, #680]
+    add sp, sp, #688
+    ret
+.size _Unwind_Backtrace, .-_Unwind_Backtrace
+
+.global _Unwind_ForcedUnwind
+.type _Unwind_ForcedUnwind, %function
+_Unwind_ForcedUnwind:
+    mov x11, x0
+    mov x12, x1
+    mov x13, x2
+    sub sp, sp, #688
+    mov x4, sp
+    movz x5, #85
+    movz x6, #0
+.Lmcc_forced_zero:
+    str x6, [x4], #8
+    subs x5, x5, #1
+    b.ne .Lmcc_forced_zero
+    mov x9, sp
+    stp x19, x20, [x9, #152]
+    stp x21, x22, [x9, #168]
+    stp x23, x24, [x9, #184]
+    stp x25, x26, [x9, #200]
+    stp x27, x28, [x9, #216]
+    stp x29, x30, [x9, #232]
+    add x10, sp, #688
+    str x10, [x9, #248]
+    str x30, [x9, #256]
+    str x30, [x9, #680]
+    str d8, [x9, #576]
+    str d9, [x9, #584]
+    str d10, [x9, #592]
+    str d11, [x9, #600]
+    str d12, [x9, #608]
+    str d13, [x9, #616]
+    str d14, [x9, #624]
+    str d15, [x9, #632]
+    mov x0, sp
+    mov x1, x11
+    mov x2, x12
+    mov x3, x13
+    bl mcc_unwind_forced_unwind_worker
+    ldr x30, [sp, #680]
+    add sp, sp, #688
+    ret
+.size _Unwind_ForcedUnwind, .-_Unwind_ForcedUnwind
+
+.global _Unwind_Resume
+.type _Unwind_Resume, %function
+_Unwind_Resume:
+    mov x11, x0
+    sub sp, sp, #688
+    mov x4, sp
+    movz x5, #85
+    movz x6, #0
+.Lmcc_resume_zero:
+    str x6, [x4], #8
+    subs x5, x5, #1
+    b.ne .Lmcc_resume_zero
+    mov x9, sp
+    stp x19, x20, [x9, #152]
+    stp x21, x22, [x9, #168]
+    stp x23, x24, [x9, #184]
+    stp x25, x26, [x9, #200]
+    stp x27, x28, [x9, #216]
+    stp x29, x30, [x9, #232]
+    add x10, sp, #688
+    str x10, [x9, #248]
+    str x30, [x9, #256]
+    str x30, [x9, #680]
+    str d8, [x9, #576]
+    str d9, [x9, #584]
+    str d10, [x9, #592]
+    str d11, [x9, #600]
+    str d12, [x9, #608]
+    str d13, [x9, #616]
+    str d14, [x9, #624]
+    str d15, [x9, #632]
+    mov x0, sp
+    mov x1, x11
+    bl mcc_unwind_resume_worker
+    bl abort
+.size _Unwind_Resume, .-_Unwind_Resume
+
 .global mcc_strip_pac
 .hidden mcc_strip_pac
 .type mcc_strip_pac, %function

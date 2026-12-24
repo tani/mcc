@@ -1,5 +1,10 @@
-#include "../complex_ops.h"
 #include "types.h"
+#ifdef __x86_64__
+/* Preserve both double operands' products before cancellation on x86-64,
+   where the native long double has only 64 significand bits. */
+#define MCC_COMPLEX_QUAD
+#endif
+#include "../complex_ops.h"
 
 void __mcc_complex_binary(void *, const void *, const void *, unsigned, bool);
 
@@ -24,7 +29,7 @@ void __mcc_complex_binary(void *output, const void *left, const void *right,
                           unsigned width, bool divide)
 {
     ComplexNumber a = load_complex(left, width), b = load_complex(right, width);
-    ComplexNumber result = divide ? complex_quotient(a, b) : complex_product(a, b);
+    ComplexNumber result = divide ? complex_quotient(a, b) : complex_product(a, b, true);
     if (width == sizeof(float)) {
         float pair[2] = {(float)result.real, (float)result.imaginary};
         memcpy(output, pair, sizeof pair);
@@ -40,7 +45,7 @@ void __mcc_complex_binary(void *output, const void *left, const void *right,
 #define COMPLEX_ABI(mode, real_type)                                                      \
     real_type _Complex __mul##mode##3(real_type ar, real_type ai, real_type br, real_type bi) \
     {                                                                                   \
-        ComplexNumber result = complex_product((ComplexNumber){ar, ai}, (ComplexNumber){br, bi}); \
+        ComplexNumber result = complex_product((ComplexNumber){ar, ai}, (ComplexNumber){br, bi}, true); \
         real_type parts[2] = {(real_type)result.real, (real_type)result.imaginary};       \
         real_type _Complex value;                                                       \
         memcpy(&value, parts, sizeof value);                                             \

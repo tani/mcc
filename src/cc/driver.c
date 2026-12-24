@@ -21,10 +21,10 @@ typedef struct {
 
 static void usage(FILE *out)
 {
-    fputs("Usage: mcc [-std=DIALECT] [-E|-fsyntax-only|-S|-c] [-o FILE] INPUT...\n"
+    fputs("Usage: mcc [-std=c11|iso9899:2011] [-E|-fsyntax-only|-S|-c] [-o FILE] INPUT...\n"
           "       -I DIR, -isystem DIR, -D MACRO[=VALUE], -U MACRO\n"
           "       -P to omit line markers in -E output\n"
-          "       -w, -Werror\n"
+          "       -w, -Werror, -pedantic, -pedantic-errors, -Wpedantic\n"
           "       -ffreestanding, -fhosted\n"
           "       -static, -shared, -L DIR, -l LIBRARY, -pthread, -Wl,OPTIONS\n"
           "       --target=aarch64-linux-gnu or --target=x86_64-linux-gnu\n"
@@ -64,18 +64,9 @@ static const char *operand(Driver *d, int argc, char **argv, int *i, size_t pref
 
 static void dialect_option(Context *c, const char *name)
 {
-    const char *version = *name == 'c' ? name + 1 : "";
-    static const struct { const char *name; CStandard standard; } versions[] = {
-        {"89", C90}, {"90", C90}, {"9x", C99}, {"99", C99}, {"1x", C11},
-        {"11", C11}, {"17", C17}, {"18", C17}, {"2x", C23}, {"23", C23}, {"2y", C2Y},
-    };
-    for (size_t i = 0; i < sizeof versions / sizeof *versions; i++) {
-        if (equal(version, versions[i].name)) {
-            c->dialect.standard = versions[i].standard;
-            return;
-        }
-    }
-    error(c, (Loc){0}, "unknown C dialect '%s'", name);
+    if (!equal(name, "c11") && !equal(name, "iso9899:2011"))
+        error(c, (Loc){0}, "unsupported C standard '%s': mcc implements ISO C11 only "
+                           "(use -std=c11 or -std=iso9899:2011)", name);
 }
 
 static void parse_options(Driver *d, int argc, char **argv)
@@ -112,10 +103,10 @@ static void parse_options(Driver *d, int argc, char **argv)
         } else if (equal(arg, "-fhosted")) {
             c->freestanding = false;
         } else if (equal(arg, "-pedantic-errors")) {
-            c->dialect.pedantic = PEDANTIC_ERROR;
-        } else if (equal(arg, "-pedantic")) {
-            if (c->dialect.pedantic != PEDANTIC_ERROR)
-                c->dialect.pedantic = PEDANTIC_WARN;
+            c->pedantic = true;
+            c->pedantic_errors = true;
+        } else if (equal(arg, "-pedantic") || equal(arg, "-Wpedantic")) {
+            c->pedantic = true;
         } else if (equal(arg, "-w")) {
             c->suppress_warnings = true;
         } else if (equal(arg, "-Werror")) {
@@ -176,6 +167,8 @@ static void system_headers(Context *c)
     const char *compiler_headers = getenv("MCC_COMPILER_INCLUDE");
     PUSH(c, c->system_includes,
          compiler_headers && *compiler_headers ? compiler_headers : MCC_BUILTIN_INCLUDE);
+    if (c->freestanding)
+        return;
     const char *libc_headers = getenv("MCC_SYSTEM_INCLUDE");
     if (libc_headers && *libc_headers) {
         PUSH(c, c->system_includes, libc_headers);
@@ -197,9 +190,11 @@ static void system_headers(Context *c)
 static bool compile_source(Driver *d, const char *path, FILE *out)
 {
     Context c = {
-        .target = d->options.target, .dialect = d->options.dialect,
+        .target = d->options.target,
         .includes = d->options.includes, .system_includes = d->options.system_includes,
         .warnings_as_errors = d->options.warnings_as_errors,
+        .pedantic = d->options.pedantic,
+        .pedantic_errors = d->options.pedantic_errors,
         .syntax_only = d->mode == CHECK,
         .suppress_warnings = d->options.suppress_warnings,
         .freestanding = d->options.freestanding,
@@ -430,7 +425,7 @@ static bool run_driver(Driver *d)
 
 int main(int argc, char **argv)
 {
-    Driver d = {.options = {.target = native_target(), .dialect = {.standard = C11}}};
+    Driver d = {.options = {.target = native_target()}};
     parse_options(&d, argc, argv);
     system_headers(&d.options);
     bool ok = !d.options.failed && (d.stopped || run_driver(&d));

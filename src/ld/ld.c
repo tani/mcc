@@ -1719,6 +1719,15 @@ bool link_elf(Context *c, LinkOptions *options)
                 .base = options->pie || options->shared ? 0 : BASE_ADDRESS,
                 .dynamic = options->shared || options->interpreter != NULL};
     l.buckets = alloc(c, l.bucket_count * sizeof *l.buckets);
+    if (options->static_libc) {
+        /* glibc's static stream jump tables can reference these only weakly.
+           Weak references do not extract archive members, leaving NULL slots
+           when an application first allocates a byte or wide stream buffer.
+           Request the members if present without requiring their names in
+           glibc versions that provide the jump tables differently. */
+        global_symbol(&l, "_IO_file_doallocate", true)->referenced = true;
+        global_symbol(&l, "_IO_wfile_doallocate", true)->referenced = true;
+    }
     for (size_t i = 1; i < OUT_COUNT; i++)
         l.sections[i].alignment = 1;
     if (!ld_inputs(c, &l, options))

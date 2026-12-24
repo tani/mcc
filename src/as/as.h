@@ -30,6 +30,8 @@ typedef struct {
     VECTOR(AsmSection) sections;
     VECTOR(AsmSymbol *) symbols;
     VECTOR(AsmDifference) differences;
+    AsmSymbol **symbol_table;
+    size_t symbol_capacity;
 } Assembler;
 
 bool mas_assemble(Context *, ElfOptions *);

@@ -64,10 +64,17 @@ typedef _Atomic(uintmax_t) atomic_uintmax_t;
 
 typedef struct { _Atomic(_Bool) __value; } atomic_flag;
 
+void atomic_thread_fence(memory_order);
+void atomic_signal_fence(memory_order);
+_Bool atomic_flag_test_and_set(volatile atomic_flag *);
+_Bool atomic_flag_test_and_set_explicit(volatile atomic_flag *, memory_order);
+void atomic_flag_clear(volatile atomic_flag *);
+void atomic_flag_clear_explicit(volatile atomic_flag *, memory_order);
+
 #define ATOMIC_VAR_INIT(value) (value)
 #define ATOMIC_FLAG_INIT { 0 }
 #define atomic_init(object, value) atomic_store_explicit((object), (value), memory_order_relaxed)
-#define kill_dependency(value) (value)
+#define kill_dependency(value) ((void)0, (value))
 
 #define atomic_thread_fence(order) __mcc_atomic_thread_fence(order)
 #define atomic_signal_fence(order) __mcc_atomic_signal_fence(order)

@@ -1,4 +1,4 @@
-#define _GNU_SOURCE
+#define _POSIX_C_SOURCE 200809L
 #include "ld.h"
 
 #include <stdlib.h>
@@ -126,6 +126,7 @@ bool mld_link(Context *c, Strings args)
     if (!libc)
         return false;
     options.root = root;
+    options.static_libc = static_link;
     options.pie &= !static_link;
     if (!static_link && !options.shared)
         options.interpreter = interpreter(c, machine, libc, root);

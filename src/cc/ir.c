@@ -1,6 +1,5 @@
 #include "compiler.h"
 #include "parser.h"
-#include "int128_math.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -23,7 +22,7 @@ typedef struct {
 
 typedef struct {
     size_t label;
-    Integer128 value;
+    uint64_t value;
     bool otherwise;
     Node *node;
 } Case;
@@ -94,7 +93,6 @@ static size_t imm(Lower *l, Type *type, uint64_t n)
     return immediate_integer(l, type, (Integer128){n, 0});
 }
 
-static size_t wide_value_operation(Lower *, int, size_t, size_t, Type *);
 static size_t scalar_cast(Lower *, size_t, Type *, Type *);
 static size_t quad_operation(Lower *, int, size_t, size_t, Type *);
 
@@ -108,8 +106,6 @@ static size_t operation(Lower *l, int op, size_t a, size_t b, Type *type)
     Type *operand = l->function->slots.data[a - 1].type;
     if (x86_quad(l, operand))
         return quad_operation(l, op, a, b, type);
-    if (integer128(operand))
-        return wide_value_operation(l, op, a, b, type);
     size_t id = slot(l, type);
     put(l, (Inst){.code = I_BINARY, .dest = id, .a = a, .b = b, .op = op,
                   .type = type, .source_type = l->function->slots.data[a - 1].type});
@@ -123,7 +119,7 @@ static size_t truth(Lower *l, size_t id, Loc loc)
         error(l->context, loc, "condition requires a scalar operand");
         return imm(l, type_int(l->context, 0, true), 0);
     }
-    if (from->kind != TY_FLOAT && !integer128(from))
+    if (from->kind != TY_FLOAT)
         return id;
     Type *to = type_int(l->context, 0, true);
     return scalar_cast(l, id, from, to);
@@ -193,7 +189,7 @@ static size_t value(Lower *, Node *);
 
 static void statement(Lower *, Node *);
 static void block_statement(Lower *, Node *);
-static void init_object(Lower *, size_t, Type *, Node *);
+static void init_object(Lower *, size_t, Type *, Node *, bool);
 
 static size_t storage_address(Lower *l, Symbol *s)
 {
@@ -246,16 +242,28 @@ static size_t address(Lower *l, Node *n)
     switch (n->kind) {
     case N_SYMBOL: return address_symbol(l, n->symbol);
     case N_COMPOUND: {
+        for (size_t i = 0; i < n->list.len; i++)
+            value(l, n->list.data[i]);
         size_t at = address_symbol(l, n->symbol);
         if (n->symbol->local) {
             if (aggregate(n->type))
                 put(l, (Inst){.code = I_MEMZERO, .a = at, .immediate = n->type->size});
-            init_object(l, at, n->type, n->symbol->init);
+            init_object(l, at, n->type, n->symbol->init, false);
         }
         return at;
     }
     case N_DEREF: return value(l, n->left);
-    case N_MEMBER: return offset(l, value(l, n->left), n->integer);
+    case N_MEMBER: {
+        bool lvalue = expression_lvalue(n->left);
+        size_t base = lvalue ? address(l, n->left) : value(l, n->left);
+        if (!lvalue) {
+            size_t temporary = object_slot(l, n->left->type);
+            put(l, (Inst){.code = I_MEMCOPY, .a = temporary, .b = base,
+                          .immediate = n->left->type->size});
+            base = temporary;
+        }
+        return offset(l, base, n->integer);
+    }
     default:
         error(l->context, n->loc, "cannot take the address of this expression");
         return imm(l, pointer(l->context, n->type), 0);
@@ -264,6 +272,23 @@ static size_t address(Lower *l, Node *n)
 
 static size_t plain_load(Lower *l, size_t at, Type *type)
 {
+    if ((type->qualifiers & S_VOLATILE) &&
+        (type->kind == TY_COMPLEX || type->kind == TY_STRUCT || type->kind == TY_UNION)) {
+        size_t copy = object_slot(l, type);
+        if (type->kind == TY_COMPLEX) {
+            Type *part = type->base;
+            for (unsigned i = 0; i < 2; i++) {
+                size_t source = offset(l, at, i * part->size);
+                size_t target = offset(l, copy, i * part->size);
+                size_t value = slot(l, part);
+                put(l, (Inst){.code = I_LOAD, .dest = value, .a = source, .type = part});
+                put(l, (Inst){.code = I_STORE, .a = target, .b = value, .type = part});
+            }
+        } else {
+            put(l, (Inst){.code = I_MEMCOPY, .a = copy, .b = at, .immediate = type->size});
+        }
+        return copy;
+    }
     if (address_value(type) || type->kind == TY_FUNC)
         return at;
     if (type->kind == TY_VOID)
@@ -307,48 +332,6 @@ static size_t quad_operation(Lower *l, int op, size_t a, size_t b, Type *type)
     Type *integer = type_int(l->context, 3, false);
     size_t cmp = runtime_call(l, helper, integer, args, 2);
     return operation(l, op, cmp, imm(l, integer, 0), type);
-}
-
-static size_t wide_value_operation(Lower *l, int op, size_t a, size_t b, Type *type)
-{
-    Context *c = l->context;
-    Type *operand = l->function->slots.data[a - 1].type;
-    WideOperation operation;
-    if (!wide_operation(op, &operation)) {
-        error(c, (Loc){0}, "unsupported 128-bit arithmetic operation");
-        return imm(l, type, 0);
-    }
-    size_t result = slot(l, operand);
-    Type *small = type_int(c, 3, true), *boolean = type_int(c, 0, true);
-    Type *nothing = alloc(c, sizeof *nothing);
-    *nothing = (Type){.kind = TY_VOID, .align = 1, .complete = true};
-    size_t args[] = {value_address(l, result, operand), value_address(l, a, operand),
-                     value_address(l, b, operand), imm(l, small, operation),
-                     imm(l, boolean, operand->uns)};
-    runtime_call(l, "__mcc_int128_binary", nothing, args, sizeof args / sizeof *args);
-    if (integer128(type))
-        return result;
-    size_t dest = slot(l, type);
-    put(l, (Inst){.code = I_CAST, .dest = dest, .a = result, .type = type,
-                  .source_type = operand});
-    return dest;
-}
-
-static size_t convert_wide_float(Lower *l, size_t source, Type *from, Type *to)
-{
-    Context *c = l->context;
-    bool to_integer = integer128(to);
-    Type *floating = to_integer ? from : to;
-    bool uns = (to_integer ? to : from)->uns;
-    size_t result = slot(l, to);
-    Type *nothing = alloc(c, sizeof *nothing);
-    *nothing = (Type){.kind = TY_VOID, .align = 1, .complete = true};
-    size_t args[] = {value_address(l, result, to), value_address(l, source, from),
-                     imm(l, type_int(c, 3, true), floating_format(c->target, floating)),
-                     imm(l, type_int(c, 0, true), uns)};
-    const char *helper = to_integer ? "__mcc_int128_from_float" : "__mcc_int128_to_float";
-    runtime_call(l, helper, nothing, args, sizeof args / sizeof *args);
-    return result;
 }
 
 static size_t atomic_size(Lower *l, Type *type)
@@ -452,9 +435,6 @@ static size_t quad_cast(Lower *l, size_t in, Type *from, Type *to)
 
 static size_t scalar_cast(Lower *l, size_t in, Type *from, Type *to)
 {
-    if ((integer128(to) && from->kind == TY_FLOAT) ||
-        (to->kind == TY_FLOAT && integer128(from)))
-        return convert_wide_float(l, in, from, to);
     if (from->kind == TY_FLOAT && to->kind == TY_FLOAT &&
         floating_format(l->context->target, from) == floating_format(l->context->target, to))
         return in;
@@ -538,8 +518,8 @@ static size_t complex_binary(Lower *l, Node *n)
         *void_type = (Type){.kind = TY_VOID, .align = 1, .complete = true};
         size_t divide = imm(l, type_int(l->context, 0, true), n->op == '/');
         if (binary128(l->context->target, base)) {
-            size_t args[] = {dest, a, b, divide};
-            runtime_call(l, "__mcc_quad_complex_binary", void_type, args, 4);
+            size_t args[] = {dest, a, b, divide, imm(l, type_int(l->context, 0, true), 0)};
+            runtime_call(l, "__mcc_quad_complex_binary", void_type, args, 5);
         } else {
             size_t args[] = {dest, a, b, imm(l, type_int(l->context, 3, true), base->size), divide};
             runtime_call(l, "__mcc_complex_binary", void_type, args, 5);
@@ -575,35 +555,36 @@ static size_t atomic_update(Lower *l, Node *n, size_t at)
     Type *type = n->type;
     size_t operand = value(l, n->third);
     size_t expected = object_slot(l, type);
+    bool floating = type->kind == TY_FLOAT || type->kind == TY_COMPLEX ||
+                    n->third->type->kind == TY_FLOAT || n->third->type->kind == TY_COMPLEX;
+    Type *nothing = NULL;
+    size_t environment = 0;
+    if (floating) {
+        Type *storage = alloc(l->context, sizeof *storage);
+        *storage = (Type){.kind = TY_ARRAY, .size = 32, .align = 8, .complete = true,
+                          .base = type_int(l->context, 0, true), .length = 32};
+        environment = object_slot(l, storage);
+        nothing = alloc(l->context, sizeof *nothing);
+        *nothing = (Type){.kind = TY_VOID, .align = 1, .complete = true};
+    }
     atomic_access(l, type, at, 0, expected, AT_LOAD);
     size_t retry = new_label(l);
     mark(l, retry);
     size_t before = plain_load(l, expected, type);
+    if (floating)
+        runtime_call(l, "__mcc_fenv_hold", nothing, &environment, 1);
     Substitution rhs = {l->substitution, n->third, operand};
     Substitution lhs = {&rhs, n->left, before};
     l->substitution = &lhs;
     size_t desired = value(l, n->right);
     l->substitution = rhs.previous;
     size_t success = atomic_compare(l, type, at, expected, value_address(l, desired, type));
+    if (floating) {
+        size_t args[] = {environment, success};
+        runtime_call(l, "__mcc_fenv_finish", nothing, args, 2);
+    }
     branch(l, success, retry, false, n->loc);
     return n->postfix ? before : desired;
-}
-
-static size_t atomic_wide_rmw(Lower *l, Node *n, size_t at, size_t operand, unsigned op)
-{
-    static const int operators[] = {
-        [AT_ADD] = '+', [AT_SUB] = '-', [AT_AND] = '&', [AT_OR] = '|', [AT_XOR] = '^'
-    };
-    Type *type = n->operand_type;
-    size_t expected = object_slot(l, type);
-    atomic_access(l, type, at, 0, expected, AT_LOAD);
-    size_t retry = new_label(l);
-    mark(l, retry);
-    size_t before = plain_load(l, expected, type);
-    size_t after = operation(l, operators[op], before, operand, type);
-    size_t success = atomic_compare(l, type, at, expected, value_address(l, after, type));
-    branch(l, success, retry, false, n->loc);
-    return before;
 }
 
 static size_t atomic_value(Lower *l, Node *n)
@@ -629,8 +610,6 @@ static size_t atomic_value(Lower *l, Node *n)
     if (op == AT_COMPARE)
         return atomic_compare(l, type, at, args[1], value_address(l, args[2], type));
     if (op >= AT_ADD && op <= AT_XOR) {
-        if (integer128(type))
-            return atomic_wide_rmw(l, n, at, args[1], op);
         Type *wide = type_int(c, 4, true), *small = type_int(c, 3, true);
         size_t rmw[] = {at, args[1], imm(l, small, type->size), imm(l, small, op)};
         size_t result = runtime_call(l, "__mcc_atomic_rmw", wide, rmw, sizeof rmw / sizeof *rmw);
@@ -651,11 +630,6 @@ static void return_value(Lower *l, size_t result, Loc loc)
 
 static size_t bit_load(Lower *l, size_t at, Type *type, unsigned bit, unsigned width)
 {
-    if (integer128(type)) {
-        size_t bits = plain_load(l, at, type);
-        size_t shifted = operation(l, SHL, bits, imm(l, type, 128 - bit - width), type);
-        return operation(l, SHR, shifted, imm(l, type, 128 - width), type);
-    }
     size_t dest = slot(l, type);
     put(l, (Inst){.code = I_BITLOAD, .a = at, .dest = dest, .type = type, .bit = bit, .width = width});
     return dest;
@@ -663,16 +637,6 @@ static size_t bit_load(Lower *l, size_t at, Type *type, unsigned bit, unsigned w
 
 static void bit_store(Lower *l, size_t at, size_t val, Type *type, unsigned bit, unsigned width)
 {
-    if (integer128(type)) {
-        Integer128 mask = wide_shift_left(wide_mask(width), bit);
-        Integer128 inverse = {~mask.lo, ~mask.hi};
-        size_t previous = plain_load(l, at, type);
-        size_t clear = operation(l, '&', previous, immediate_integer(l, type, inverse), type);
-        size_t shifted = operation(l, SHL, val, imm(l, type, bit), type);
-        size_t field = operation(l, '&', shifted, immediate_integer(l, type, mask), type);
-        store(l, at, operation(l, '|', clear, field, type), type);
-        return;
-    }
     put(l, (Inst){.code = I_BITSTORE, .a = at, .b = val, .type = type, .bit = bit, .width = width});
 }
 
@@ -767,6 +731,10 @@ static size_t scalar_full_expression(Lower *l, Node *expr, FullExpression contex
 static void branch_full_expression(Lower *l, Node *expr, size_t label, bool nonzero, Loc loc)
 {
     expr = decay(l->context, expr);
+    if (!scalar(expr->type)) {
+        error(l->context, loc, "condition must have scalar type");
+        return;
+    }
     size_t result = scalar_full_expression(l, expr, FULL_CONDITION);
     branch_expression(l, expr, result, label, nonzero, loc);
 }
@@ -811,7 +779,7 @@ static size_t value(Lower *l, Node *n)
             return sub->value;
     Type *t = n->type;
     switch (n->kind) {
-    case N_INT: return immediate_integer(l, t, (Integer128){n->integer, n->integer_high});
+    case N_INT: return immediate_integer(l, t, (Integer128){n->integer, 0});
     case N_FLOAT: {
         if (n->flags & FLOAT_BITS_LITERAL)
             return immediate_integer(l, t, (Integer128){n->integer, n->integer_high});
@@ -889,14 +857,6 @@ static size_t value(Lower *l, Node *n)
             parts.real = negate_scalar(l, parts.real, from->base);
             parts.imaginary = negate_scalar(l, parts.imaginary, from->base);
             return make_complex(l, t, parts);
-        }
-        if (integer128(from)) {
-            if (n->op == '~') {
-                size_t ones = immediate_integer(l, from, (Integer128){UINT64_MAX, UINT64_MAX});
-                return operation(l, '^', in, ones, t);
-            }
-            size_t zero = imm(l, from, 0);
-            return n->op == '-' ? operation(l, '-', zero, in, t) : operation(l, EQ, in, zero, t);
         }
         if (x86_quad(l, from)) {
             if (n->op == '-')
@@ -984,9 +944,17 @@ static size_t value(Lower *l, Node *n)
     }
 }
 
-static void init_object(Lower *l, size_t at, Type *t, Node *init)
+static void init_object(Lower *l, size_t at, Type *t, Node *init, bool has_value)
 {
     if (init->kind == N_INIT) {
+        if ((init->flags & INIT_EXPLICIT) && has_value) {
+            put(l, (Inst){.code = I_MEMZERO, .a = at, .immediate = t->size});
+            has_value = false;
+        }
+        if (init->left) {
+            init_object(l, at, t, init->left, false);
+            has_value = true;
+        }
         for (size_t i = 0; i < init->list.len; i++) {
             Node *item = init->list.data[i];
             size_t index = item->integer;
@@ -996,13 +964,15 @@ static void init_object(Lower *l, size_t at, Type *t, Node *init)
             if (m.bit_field)
                 bit_store(l, place, value(l, item->left), m.type, m.bit, m.width);
             else
-                init_object(l, place, m.type, item->left);
+                init_object(l, place, m.type, item->left, has_value);
         }
     } else if (t->kind == TY_ARRAY && init->kind == N_SYMBOL && init->symbol->bytes) {
         size_t from = value(l, init);
         size_t length = init->symbol->byte_count;
         if (length > t->size)
             length = t->size;
+        if (has_value && length < t->size)
+            put(l, (Inst){.code = I_MEMZERO, .a = at, .immediate = t->size});
         put(l, (Inst){.code = I_MEMCOPY, .a = at, .b = from, .immediate = length});
     } else {
         store(l, at, value(l, init), t);
@@ -1034,14 +1004,20 @@ static void gather_cases(Lower *l, Cases *cases, Node *n, Type *t)
     if (n->kind == N_CASE || n->kind == N_DEFAULT) {
         Case item = {.node = n, .label = new_label(l), .otherwise = n->kind == N_DEFAULT};
         if (!item.otherwise) {
-            Node *low = convert(l->context, n->left, t, n->loc);
-            if (!constant_integer(l->context, low, &item.value))
+            uint64_t unconverted;
+            if (!integer_constant_operands(l->context, n->left) ||
+                !constant_int(l->context, n->left, &unconverted)) {
                 error(l->context, n->loc, "case value must be an integer constant");
+            } else {
+                Node *low = convert(l->context, n->left, t, n->loc);
+                if (!constant_int(l->context, low, &item.value))
+                    error(l->context, n->loc, "case value must be an integer constant");
+            }
         }
         for (size_t i = 0; i < cases->len; i++) {
             Case prior = cases->data[i];
             if (prior.otherwise == item.otherwise &&
-                (item.otherwise || !wide_compare(item.value, prior.value, t->uns)))
+                (item.otherwise || item.value == prior.value))
                 error(l->context, n->loc, "duplicate switch case");
         }
         PUSH(l->context, *cases, item);
@@ -1068,27 +1044,26 @@ static void switch_statement(Lower *l, Node *n)
         error(c, n->loc, "switch requires integer type");
         return;
     }
-    if (t->rank < 3)
-        t = type_int(c, 3, false);
-    Node *expression = convert(c, n->left, t, n->loc);
+    Node *expression = integer_promote(c, n->left);
+    t = expression->type;
     size_t control = scalar_full_expression(l, expression, FULL_VALUE);
     size_t done = new_label(l), fallback = done;
     Type *i = type_int(c, 3, false);
     Cases cases = {0};
     gather_cases(l, &cases, n->right, t);
-    Integer128 selected_value;
+    uint64_t selected_value;
     bool constant = !c->syntax_only && fixed_control_value(c, expression) &&
-                    constant_integer(c, expression, &selected_value);
+                    constant_int(c, expression, &selected_value);
     size_t selected = 0;
     for (size_t j = 0; j < cases.len; j++) {
         Case item = cases.data[j];
         if (item.otherwise) {
             fallback = item.label;
         } else if (constant) {
-            if (!wide_compare(item.value, selected_value, t->uns))
+            if (item.value == selected_value)
                 selected = item.label;
         } else {
-            size_t match = operation(l, EQ, control, immediate_integer(l, t, item.value), i);
+            size_t match = operation(l, EQ, control, imm(l, t, item.value), i);
             branch(l, match, item.label, true, n->loc);
         }
     }
@@ -1185,7 +1160,7 @@ static void statement(Lower *l, Node *n)
                 size_t place = address_symbol(l, s);
                 if (aggregate(s->type))
                     put(l, (Inst){.code = I_MEMZERO, .a = place, .immediate = s->type->size});
-                init_object(l, place, s->type, s->init);
+                init_object(l, place, s->type, s->init, false);
                 restore(l, prior, s->loc);
             }
         }
@@ -1274,6 +1249,327 @@ static void check_function_flow(Lower *l, bool noreturn)
             instructions.data[i].code = I_TRAP;
 }
 
+static bool same_representation(Type *a, Type *b)
+{
+    if (a == b)
+        return true;
+    if (!a || !b || a->kind != b->kind)
+        return false;
+    if (a->kind == TY_PTR)
+        return a->size == b->size;
+    if (a->kind == TY_INT || a->kind == TY_BOOL || a->kind == TY_FLOAT || a->kind == TY_COMPLEX)
+        return a->size == b->size && a->uns == b->uns;
+    return false;
+}
+
+static size_t resolve_slot(size_t *alias, size_t id)
+{
+    while (id && alias[id]) {
+        size_t next = alias[id];
+        if (alias[next])
+            alias[id] = alias[next];
+        id = next;
+    }
+    return id;
+}
+
+static bool integer_slot_type(const Type *t)
+{
+    return t && (t->kind == TY_INT || t->kind == TY_BOOL) && t->size && t->size <= 8;
+}
+
+static bool widening_preserves(const Type *from, const Type *to)
+{
+    if (!integer_slot_type(from) || !integer_slot_type(to))
+        return false;
+    if (from->kind == TY_BOOL)
+        return true;
+    if (to->kind == TY_BOOL)
+        return false;
+    if (from->size == to->size)
+        return from->uns == to->uns;
+    if (from->size < to->size)
+        return from->uns || !to->uns;
+    return false;
+}
+
+static uint64_t integer_value(uint64_t value, Type *t)
+{
+    if (!t || !integer_slot_type(t))
+        return value;
+    if (t->kind == TY_BOOL)
+        return value != 0;
+    unsigned bits = t->size * 8;
+    if (bits >= 64)
+        return value;
+    uint64_t mask = (UINT64_C(1) << bits) - 1;
+    value &= mask;
+    if (!t->uns && (value & (UINT64_C(1) << (bits - 1))))
+        value |= ~mask;
+    return value;
+}
+
+static bool fold_unary_constant(const Inst *in, uint64_t value, uint64_t *result)
+{
+    if (!integer_slot_type(in->source_type) || !integer_slot_type(in->type))
+        return false;
+    uint64_t r;
+    switch (in->op) {
+    case '!': r = !value; break;
+    case '-': r = UINT64_C(0) - value; break;
+    case '~': r = ~value; break;
+    default: return false;
+    }
+    *result = integer_value(r, in->type);
+    return true;
+}
+
+static bool fold_binary_constant(const Inst *in, uint64_t a, uint64_t b, uint64_t *result)
+{
+    if (!integer_slot_type(in->source_type) || !integer_slot_type(in->type))
+        return false;
+    bool uns = in->source_type->uns;
+    uint64_t r;
+    switch (in->op) {
+    case '+': r = a + b; break;
+    case '-': r = a - b; break;
+    case '*': r = a * b; break;
+    case '&': r = a & b; break;
+    case '|': r = a | b; break;
+    case '^': r = a ^ b; break;
+    case SHL: r = a << (b & 63); break;
+    case SHR: r = uns ? a >> (b & 63) : (uint64_t)((int64_t)a >> (b & 63)); break;
+    case '/':
+    case '%':
+        if (!b)
+            return false;
+        if (uns)
+            r = in->op == '/' ? a / b : a % b;
+        else {
+            if ((int64_t)a == INT64_MIN && (int64_t)b == -1)
+                return false;
+            r = in->op == '/' ? (uint64_t)((int64_t)a / (int64_t)b) :
+                                (uint64_t)((int64_t)a % (int64_t)b);
+        }
+        break;
+    case EQ: r = a == b; break;
+    case NE: r = a != b; break;
+    case '<': r = uns ? a < b : (int64_t)a < (int64_t)b; break;
+    case '>': r = uns ? a > b : (int64_t)a > (int64_t)b; break;
+    case LE: r = uns ? a <= b : (int64_t)a <= (int64_t)b; break;
+    case GE: r = uns ? a >= b : (int64_t)a >= (int64_t)b; break;
+    default: return false;
+    }
+    *result = integer_value(r, in->type);
+    return true;
+}
+
+static bool const_slot(const bool *known, const uint64_t *value, size_t slot,
+                       size_t count, uint64_t expected)
+{
+    return slot && slot <= count && known[slot] && value[slot] == expected;
+}
+
+/*
+ * Every IR value is single-assignment.  Copies and representation-preserving
+ * casts are pure aliases, so later reads can use the original value directly.
+ * Constants and algebraic identities are folded in the same pass.
+ */
+static void fold_slots(Context *c, FunctionIR *f)
+{
+    size_t count = f->slots.len;
+    if (!count)
+        return;
+    bool *addressed = alloc(c, (count + 1) * sizeof *addressed);
+    size_t *defs = alloc(c, (count + 1) * sizeof *defs);
+    for (size_t i = 0; i < f->instructions.len; i++) {
+        Inst *in = &f->instructions.data[i];
+        if (in->code == I_ADDRESS && in->a && in->a <= count)
+            addressed[in->a] = true;
+        if (in->dest && in->dest <= count)
+            defs[in->dest]++;
+    }
+    size_t *alias = alloc(c, (count + 1) * sizeof *alias);
+    bool *known = alloc(c, (count + 1) * sizeof *known);
+    uint64_t *constant = alloc(c, (count + 1) * sizeof *constant);
+    size_t *cast_source = alloc(c, (count + 1) * sizeof *cast_source);
+    Type **cast_source_type = alloc(c, (count + 1) * sizeof *cast_source_type);
+    Type **cast_target_type = alloc(c, (count + 1) * sizeof *cast_target_type);
+    size_t out = 0;
+    for (size_t i = 0; i < f->instructions.len; i++) {
+        Inst in = f->instructions.data[i];
+        if (in.a)
+            in.a = resolve_slot(alias, in.a);
+        if (in.b)
+            in.b = resolve_slot(alias, in.b);
+        for (size_t j = 0; j < in.args.len; j++)
+            in.args.data[j] = resolve_slot(alias, in.args.data[j]);
+        bool single_dest = in.dest && in.dest <= count && defs[in.dest] == 1 &&
+                           !addressed[in.dest];
+        if (in.code == I_IMMEDIATE && single_dest && integer_slot_type(in.type)) {
+            known[in.dest] = true;
+            constant[in.dest] = integer_value(in.immediate, in.type);
+        }
+        bool drop = false;
+        if (single_dest && in.a && in.a <= count && defs[in.a] == 1 && !addressed[in.a]) {
+            if (in.code == I_COPY) {
+                Type *to = in.type ? in.type : f->slots.data[in.dest - 1].type;
+                Type *from = f->slots.data[in.a - 1].type;
+                if (same_representation(to, from)) {
+                    alias[in.dest] = in.a;
+                    drop = true;
+                }
+            } else if (in.code == I_CAST) {
+                if (same_representation(in.source_type, in.type) ||
+                    widening_preserves(in.source_type, in.type)) {
+                    alias[in.dest] = in.a;
+                    drop = true;
+                } else if (known[in.a] && integer_slot_type(in.source_type) &&
+                           integer_slot_type(in.type)) {
+                    uint64_t value = integer_value(constant[in.a], in.type);
+                    in = (Inst){.code = I_IMMEDIATE, .loc = in.loc, .dest = in.dest,
+                                .immediate = value, .type = in.type};
+                    known[in.dest] = true;
+                    constant[in.dest] = value;
+                } else {
+                    size_t origin = in.a;
+                    Type *origin_type = in.source_type;
+                    if (cast_source[in.a] && cast_source_type[in.a] &&
+                        cast_target_type[in.a] && defs[in.a] == 1 &&
+                        !addressed[in.a] && defs[cast_source[in.a]] == 1 &&
+                        !addressed[cast_source[in.a]] &&
+                        same_representation(cast_target_type[in.a], in.source_type) &&
+                        widening_preserves(cast_source_type[in.a], cast_target_type[in.a]) &&
+                        widening_preserves(cast_target_type[in.a], in.type) &&
+                        widening_preserves(cast_source_type[in.a], in.type)) {
+                        origin = cast_source[in.a];
+                        origin_type = cast_source_type[in.a];
+                        in.a = origin;
+                        in.source_type = origin_type;
+                    }
+                    cast_source[in.dest] = origin;
+                    cast_source_type[in.dest] = origin_type;
+                    cast_target_type[in.dest] = in.type;
+                }
+            }
+        }
+        if (!drop && single_dest && integer_slot_type(in.type)) {
+            if (in.code == I_UNARY && in.a && in.a <= count && known[in.a] && defs[in.a] == 1) {
+                uint64_t value;
+                if (fold_unary_constant(&in, constant[in.a], &value)) {
+                    in = (Inst){.code = I_IMMEDIATE, .loc = in.loc, .dest = in.dest,
+                                .immediate = value, .type = in.type};
+                    known[in.dest] = true;
+                    constant[in.dest] = value;
+                }
+            } else if (in.code == I_BINARY && in.a && in.a <= count && in.b && in.b <= count) {
+                bool aknown = known[in.a] && defs[in.a] == 1;
+                bool bknown = known[in.b] && defs[in.b] == 1;
+                uint64_t value;
+                if (aknown && bknown &&
+                    fold_binary_constant(&in, constant[in.a], constant[in.b], &value)) {
+                    in = (Inst){.code = I_IMMEDIATE, .loc = in.loc, .dest = in.dest,
+                                .immediate = value, .type = in.type};
+                    known[in.dest] = true;
+                    constant[in.dest] = value;
+                } else if (in.op == '+' && const_slot(known, constant, in.b, count, 0) &&
+                           defs[in.a] == 1 && defs[in.b] == 1 &&
+                           same_representation(in.type, f->slots.data[in.a - 1].type) &&
+                           !addressed[in.a]) {
+                    alias[in.dest] = in.a;
+                    drop = true;
+                } else if (in.op == '+' && const_slot(known, constant, in.a, count, 0) &&
+                           defs[in.a] == 1 && defs[in.b] == 1 &&
+                           same_representation(in.type, f->slots.data[in.b - 1].type) &&
+                           !addressed[in.b]) {
+                    alias[in.dest] = in.b;
+                    drop = true;
+                } else if (in.op == '-' && const_slot(known, constant, in.b, count, 0) &&
+                           defs[in.a] == 1 && defs[in.b] == 1 &&
+                           same_representation(in.type, f->slots.data[in.a - 1].type) &&
+                           !addressed[in.a]) {
+                    alias[in.dest] = in.a;
+                    drop = true;
+                } else if (in.op == '*' && const_slot(known, constant, in.b, count, 1) &&
+                           defs[in.a] == 1 && defs[in.b] == 1 &&
+                           same_representation(in.type, f->slots.data[in.a - 1].type) &&
+                           !addressed[in.a]) {
+                    alias[in.dest] = in.a;
+                    drop = true;
+                } else if (in.op == '*' && const_slot(known, constant, in.a, count, 1) &&
+                           defs[in.a] == 1 && defs[in.b] == 1 &&
+                           same_representation(in.type, f->slots.data[in.b - 1].type) &&
+                           !addressed[in.b]) {
+                    alias[in.dest] = in.b;
+                    drop = true;
+                } else if ((in.op == '|' || in.op == '^' ||
+                            in.op == SHL || in.op == SHR) &&
+                           const_slot(known, constant, in.b, count, 0) &&
+                           defs[in.a] == 1 && defs[in.b] == 1 &&
+                           same_representation(in.type, f->slots.data[in.a - 1].type) &&
+                           !addressed[in.a]) {
+                    alias[in.dest] = in.a;
+                    drop = true;
+                } else if ((in.op == '|' || in.op == '^') &&
+                           const_slot(known, constant, in.a, count, 0) &&
+                           defs[in.a] == 1 && defs[in.b] == 1 &&
+                           same_representation(in.type, f->slots.data[in.b - 1].type) &&
+                           !addressed[in.b]) {
+                    alias[in.dest] = in.b;
+                    drop = true;
+                } else if ((in.op == '*' || in.op == '&' || in.op == '%') &&
+                           ((const_slot(known, constant, in.a, count, 0) && defs[in.a] == 1) ||
+                            (const_slot(known, constant, in.b, count, 0) && defs[in.b] == 1)) &&
+                           in.op != '%') {
+                    in = (Inst){.code = I_IMMEDIATE, .loc = in.loc, .dest = in.dest,
+                                .immediate = 0, .type = in.type};
+                    known[in.dest] = true;
+                    constant[in.dest] = 0;
+                } else if (in.op == '%' && const_slot(known, constant, in.b, count, 1) &&
+                           defs[in.b] == 1) {
+                    in = (Inst){.code = I_IMMEDIATE, .loc = in.loc, .dest = in.dest,
+                                .immediate = 0, .type = in.type};
+                    known[in.dest] = true;
+                    constant[in.dest] = 0;
+                }
+            }
+        }
+        if (!drop)
+            f->instructions.data[out++] = in;
+    }
+    f->instructions.len = out;
+    for (unsigned round = 0; round < 8; round++) {
+        size_t *uses = alloc(c, (count + 1) * sizeof *uses);
+        for (size_t i = 0; i < f->instructions.len; i++) {
+            Inst *in = &f->instructions.data[i];
+            if (in->a && in->a <= count)
+                uses[in->a]++;
+            if (in->b && in->b <= count)
+                uses[in->b]++;
+            for (size_t j = 0; j < in->args.len; j++)
+                if (in->args.data[j] <= count)
+                    uses[in->args.data[j]]++;
+        }
+        size_t kept = 0;
+        bool changed = false;
+        for (size_t i = 0; i < f->instructions.len; i++) {
+            Inst in = f->instructions.data[i];
+            bool pure = in.code == I_IMMEDIATE || in.code == I_REAL || in.code == I_COPY ||
+                        (in.code == I_CAST && integer_slot_type(in.source_type) &&
+                         integer_slot_type(in.type));
+            if (pure && in.dest && in.dest <= count && !addressed[in.dest] &&
+                uses[in.dest] == 0) {
+                changed = true;
+                continue;
+            }
+            f->instructions.data[kept++] = in;
+        }
+        f->instructions.len = kept;
+        if (!changed)
+            break;
+    }
+}
+
 bool lower(Context *c, Symbol *function, FunctionIR *output)
 {
     *output = (FunctionIR){.function = function};
@@ -1314,5 +1610,7 @@ bool lower(Context *c, Symbol *function, FunctionIR *output)
     bool noreturn = function_noreturn(function);
     if (!c->failed && noreturn)
         check_function_flow(&l, noreturn);
+    if (!c->failed)
+        fold_slots(c, output);
     return !c->failed;
 }

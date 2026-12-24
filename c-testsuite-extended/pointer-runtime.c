@@ -2,6 +2,9 @@
 
 static int calls;
 static int values[] = {11, 22, 33};
+struct Fields { int first, second, third; };
+union Overlay { int left, right; };
+struct Incomplete;
 
 static int *advance(void)
 {
@@ -34,5 +37,15 @@ int main(void)
     if ((1 ? NULL : read_only) != NULL || (0 ? NULL : read_only) != plain)
         return 3;
     int (*function)(void) = 1 ? answer : (void *)0;
-    return function() != 42 || (void *)0 == function;
+    if (function() != 42 || (void *)0 == function || function != &answer) return 4;
+    struct Fields fields = {1, 2, 3};
+    union Overlay overlay = {.left = 7};
+    if (!(&fields.first < &fields.second) || !(&fields.second < &fields.third) ||
+        !(&fields.second >= &fields.first) || &overlay.left != &overlay.right) return 5;
+    if (!(values < values + 3) || values + 3 - values != 3 ||
+        !(values + 2 >= values + 1) || (void *)&fields.first != &fields.first) return 6;
+    struct Incomplete *missing = 0;
+    const struct Incomplete *qualified = missing;
+    void *opaque = missing;
+    return qualified != missing || opaque != missing || missing != NULL;
 }

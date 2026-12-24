@@ -7,12 +7,13 @@ typedef struct { unsigned id; char kind; bool stack; } Register;
 
 static bool reg(const char *text, Register *result)
 {
-    if (equal(text, "sp") || equal(text, "wsp")) {
-        *result = (Register){31, *text == 's' ? 'x' : 'w', true};
+    if ((text[0] == 's' && text[1] == 'p' && !text[2]) ||
+        (text[0] == 'w' && text[1] == 's' && text[2] == 'p' && !text[3])) {
+        *result = (Register){31, text[0] == 's' ? 'x' : 'w', true};
         return true;
     }
-    if (equal(text, "xzr") || equal(text, "wzr")) {
-        *result = (Register){31, *text, false};
+    if ((text[0] == 'x' || text[0] == 'w') && text[1] == 'z' && text[2] == 'r' && !text[3]) {
+        *result = (Register){31, text[0], false};
         return true;
     }
     uint64_t n;
@@ -186,9 +187,10 @@ static const Arithmetic arithmetic_ops[] = {
 static bool arithmetic(Assembler *a, const char *op, AsmArgs *args)
 {
     bool compare = equal(op, "cmp");
+    const char *name = compare ? "subs" : op;
     const Arithmetic *operation = NULL;
     for (size_t i = 0; i < sizeof arithmetic_ops / sizeof *arithmetic_ops; i++)
-        if (equal(compare ? "subs" : op, arithmetic_ops[i].name)) {
+        if (name[0] == arithmetic_ops[i].name[0] && equal(name, arithmetic_ops[i].name)) {
             operation = &arithmetic_ops[i];
             break;
         }
@@ -311,14 +313,57 @@ static bool prefetch(Assembler *a, AsmArgs *args)
     return true;
 }
 
+typedef enum {
+    MEMORY_INVALID, MEMORY_LDR, MEMORY_STR, MEMORY_LDP, MEMORY_STP,
+    MEMORY_LDRB, MEMORY_STRB, MEMORY_LDRH, MEMORY_STRH,
+    MEMORY_LDRSB, MEMORY_LDRSH, MEMORY_LDRSW
+} MemoryOp;
+
+static MemoryOp memory_operation(const char *op)
+{
+    if (op[0] == 'l') {
+        if (op[1] != 'd')
+            return MEMORY_INVALID;
+        if (op[2] == 'r') {
+            if (!op[3])
+                return MEMORY_LDR;
+            if (op[3] == 'b' && !op[4])
+                return MEMORY_LDRB;
+            if (op[3] == 'h' && !op[4])
+                return MEMORY_LDRH;
+            if (op[3] == 's' && op[4] == 'b' && !op[5])
+                return MEMORY_LDRSB;
+            if (op[3] == 's' && op[4] == 'h' && !op[5])
+                return MEMORY_LDRSH;
+            if (op[3] == 's' && op[4] == 'w' && !op[5])
+                return MEMORY_LDRSW;
+        }
+        if (op[2] == 'p' && !op[3])
+            return MEMORY_LDP;
+        return MEMORY_INVALID;
+    }
+    if (op[0] != 's' || op[1] != 't')
+        return MEMORY_INVALID;
+    if (op[2] == 'r') {
+        if (!op[3])
+            return MEMORY_STR;
+        if (op[3] == 'b' && !op[4])
+            return MEMORY_STRB;
+        if (op[3] == 'h' && !op[4])
+            return MEMORY_STRH;
+        return MEMORY_INVALID;
+    }
+    return op[2] == 'p' && !op[3] ? MEMORY_STP : MEMORY_INVALID;
+}
+
 static bool memory(Assembler *a, const char *op, AsmArgs *args)
 {
-    bool pair = equal(op, "stp") || equal(op, "ldp");
-    bool load = !strncmp(op, "ld", 2);
-    bool narrow = equal(op, "ldrb") || equal(op, "strb") || equal(op, "ldrh") ||
-                  equal(op, "strh") || equal(op, "ldrsb") || equal(op, "ldrsh") || equal(op, "ldrsw");
-    if (!pair && !narrow && !equal(op, "ldr") && !equal(op, "str"))
+    MemoryOp kind = memory_operation(op);
+    if (kind == MEMORY_INVALID)
         return false;
+    bool pair = kind == MEMORY_LDP || kind == MEMORY_STP;
+    bool load = op[0] == 'l';
+    bool narrow = kind != MEMORY_LDR && kind != MEMORY_STR && !pair;
     unsigned at = pair ? 2u : 1u;
     Register first, second = {0};
     Address mem;
@@ -355,23 +400,23 @@ static bool memory(Assembler *a, const char *op, AsmArgs *args)
         if (narrow) {
             if (!gp(first))
                 return false;
-            if (equal(op, "ldrb") || equal(op, "strb")) {
+            if (kind == MEMORY_LDRB || kind == MEMORY_STRB) {
                 if (first.kind != 'w')
                     return false;
                 word = 0x39400000;
                 scale = 1;
-            } else if (equal(op, "ldrh") || equal(op, "strh")) {
+            } else if (kind == MEMORY_LDRH || kind == MEMORY_STRH) {
                 if (first.kind != 'w')
                     return false;
                 word = 0x79400000;
                 scale = 2;
-            } else if (equal(op, "ldrsw")) {
+            } else if (kind == MEMORY_LDRSW) {
                 if (first.kind != 'x')
                     return false;
                 word = 0xb9800000;
                 scale = 4;
             } else {
-                scale = equal(op, "ldrsb") ? 1 : 2;
+                scale = kind == MEMORY_LDRSB ? 1 : 2;
                 word = scale == 1 ? 0x39800000 : 0x79800000;
                 if (first.kind == 'w')
                     word |= 0x00400000;
@@ -382,7 +427,7 @@ static bool memory(Assembler *a, const char *op, AsmArgs *args)
         char *expr = mem.offset ? mem.offset + (*mem.offset == '#') : NULL;
         bool tls = expr && !strncmp(expr, ":tlsdesc_lo12:", 14);
         if (!post && !mem.pre && expr && (tls || !strncmp(expr, ":got_lo12:", 10)) &&
-            equal(op, "ldr") && first.kind == 'x') {
+            kind == MEMORY_LDR && first.kind == 'x') {
             AsmExpr target;
             if (!mas_expression(a, expr + (tls ? 14 : 10), &target) || !target.symbol)
                 return false;
@@ -542,20 +587,23 @@ bool mas_aarch64(Assembler *a, const char *op, AsmArgs *args)
 {
     if (a->sections.data[a->section].size % 4)
         return false;
-    if (!args->len && equal(op, "nop")) {
+    if (!args->len && op[0] == 'n' && equal(op, "nop")) {
         mas_emit(a, 0xd503201f, 4);
         return true;
     }
-    bool full_barrier = args->len == 1 && equal(args->data[0], "sy");
+    bool barrier = (op[0] == 'd' && op[1] == 's' && op[2] == 'b' && !op[3]) ||
+                   (op[0] == 'i' && op[1] == 's' && op[2] == 'b' && !op[3]);
+    bool full_barrier = barrier && args->len == 1 && equal(args->data[0], "sy");
     if (full_barrier && equal(op, "dsb")) {
         mas_emit(a, 0xd5033f9f, 4);
         return true;
     }
-    if ((!args->len || full_barrier) && equal(op, "isb")) {
+    if ((!args->len || full_barrier) && op[0] == 'i' && equal(op, "isb")) {
         mas_emit(a, 0xd5033fdf, 4);
         return true;
     }
-    if (args->len == 2 && equal(op, "movi") && *args->data[0] == 'v') {
+    if (args->len == 2 && op[0] == 'm' && op[1] == 'o' && op[2] == 'v' &&
+        equal(op, "movi") && *args->data[0] == 'v') {
         char *shape = strchr(args->data[0], '.');
         if (!shape || !equal(shape, ".16b"))
             return false;
@@ -568,19 +616,40 @@ bool mas_aarch64(Assembler *a, const char *op, AsmArgs *args)
                  ((uint32_t)(value & 31) << 5) | (uint32_t)dest, 4);
         return true;
     }
-    if (args->len == 1 && (equal(op, "svc") || equal(op, "brk"))) {
+    if (args->len == 1 && (op[0] == 's' || op[0] == 'b') &&
+        (equal(op, "svc") || equal(op, "brk"))) {
         uint64_t value;
         if (!immediate(args->data[0], &value) || value > 65535)
             return false;
         mas_emit(a, (equal(op, "svc") ? 0xd4000001 : 0xd4200000) | ((uint32_t)value << 5), 4);
         return true;
     }
-    if (equal(op, "mov") || equal(op, "movz") || equal(op, "movk") || equal(op, "movn"))
+    if (op[0] == 'm' && op[1] == 'o' && op[2] == 'v' &&
+        (equal(op, "mov") || equal(op, "movz") || equal(op, "movk") || equal(op, "movn")))
         return move(a, op, args);
-    if (equal(op, "prfm"))
+    if (op[0] == 'p' && equal(op, "prfm"))
         return prefetch(a, args);
-    if (equal(op, "mrs") || equal(op, "msr"))
+    if (op[0] == 'm' && (op[1] == 'r' || op[1] == 's') &&
+        (equal(op, "mrs") || equal(op, "msr")))
         return system_register_access(a, op, args);
-    return branch(a, op, args) || arithmetic(a, op, args) || memory(a, op, args) ||
-           integer_misc(a, op, args) || floating(a, op, args);
+    bool ok = false;
+    switch (op[0]) {
+    case 'a': ok = arithmetic(a, op, args) || integer_misc(a, op, args); break;
+    case 'b': ok = branch(a, op, args) || integer_misc(a, op, args); break;
+    case 'c': ok = branch(a, op, args) || arithmetic(a, op, args) ||
+                  integer_misc(a, op, args); break;
+    case 'e': case 'o': ok = arithmetic(a, op, args); break;
+    case 'f': ok = floating(a, op, args); break;
+    case 'l': ok = memory(a, op, args) || arithmetic(a, op, args); break;
+    case 'm': ok = arithmetic(a, op, args) || integer_misc(a, op, args); break;
+    case 'n': ok = integer_misc(a, op, args); break;
+    case 'r': ok = branch(a, op, args); break;
+    case 's': ok = memory(a, op, args) || arithmetic(a, op, args) ||
+                  integer_misc(a, op, args) || floating(a, op, args); break;
+    case 't': ok = branch(a, op, args); break;
+    case 'u': ok = arithmetic(a, op, args) || integer_misc(a, op, args) ||
+                  floating(a, op, args); break;
+    default: break;
+    }
+    return ok;
 }

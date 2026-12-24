@@ -8,7 +8,7 @@ RT_ARCHS := aarch64 x86_64
 RT_NATIVE := $(shell uname -m)
 RT_FILES := $(foreach arch,$(RT_ARCHS),$(addprefix $(RUNTIME)/$(arch)/,crt-exe.o crt-shared.o libmccrt.a))
 RT_EMBEDDED := $(RUNTIME)/embedded.o
-RT_SEED := $(RUNTIME)/seed-quad.o $(RUNTIME)/seed-quad-complex.o $(RUNTIME)/$(RT_NATIVE)/fp.o
+RT_SEED := $(RUNTIME)/seed-quad.o $(RUNTIME)/seed-quad-complex.o $(RUNTIME)/seed-memory.o $(RUNTIME)/$(RT_NATIVE)/fp.o
 CC_OBJECTS := $(addprefix $(BUILD)/cc/,driver.o cpp.o frontend.o ir.o data.o aarch64.o x86_64.o parser.o scanner.o)
 ELF_COMMON := $(addprefix $(BUILD)/,elf_tools.o core.o)
 AS_OBJECTS := $(addprefix $(BUILD)/as/,as.o aarch64.o x86_64.o)
@@ -28,7 +28,7 @@ WARN := -std=c11 -Wall -Wextra -Wpedantic -Werror \
 	-Wframe-larger-than=65536 -Wstack-usage=65536
 PARSER_WARN ?= $(if $(filter -Wall,$(WARN)),-Wno-unused-but-set-variable)
 
-.PHONY: all mas mld clean check check-strict check-extended check-bootstrap check-gcc
+.PHONY: all mas mld clean check check-strict check-extended check-c11-regressions check-bootstrap check-gcc
 all: $(PROGRAM) $(ASSEMBLER) $(LINKER)
 
 mas: $(ASSEMBLER)
@@ -50,9 +50,8 @@ $(BUILD)/%.o: src/%.c src/compiler.h src/atomic.h src/int128.h
 $(BUILD)/cc/driver.o: override CPPFLAGS += -DMCC_BUILTIN_INCLUDE='"$(CURDIR)/include"'
 $(BUILD)/cc/driver.o: src/as/as.h src/ld/ld.h src/elf_tools.h
 $(addprefix $(BUILD)/cc/,frontend.o ir.o aarch64.o x86_64.o): $(BUILD)/cc/parser.h
-$(BUILD)/cc/frontend.o: src/complex_ops.h
 $(addprefix $(BUILD)/cc/,frontend.o data.o): src/int128_float.h
-$(addprefix $(BUILD)/cc/,frontend.o data.o ir.o): src/int128_math.h
+$(addprefix $(BUILD)/cc/,frontend.o data.o): src/int128_math.h
 $(addprefix $(BUILD)/cc/,frontend.o data.o): src/quad.h
 $(BUILD)/cc/data.o: src/quad_bits.h
 $(BUILD)/as/main.o $(AS_OBJECTS): src/as/as.h src/elf_tools.h
@@ -86,6 +85,10 @@ $(RUNTIME)/seed-quad-complex.o: src/rt/quad-complex.c src/rt/types.h src/complex
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -c -o $@ $<
 
+$(RUNTIME)/seed-memory.o: src/rt/memory.c src/rt/types.h
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -c -o $@ $<
+
 $(SEED): $(CC_OBJECTS) $(AS_OBJECTS) $(LD_OBJECTS) $(ELF_COMMON) $(RUNTIME)/seed.o $(RT_SEED)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
@@ -105,13 +108,21 @@ $(RUNTIME)/aarch64/atomics.o: src/rt/atomics.awk $(ASSEMBLER)
 define rt_c
 $(RUNTIME)/$(1)/$(2).o: src/rt/$(2).c src/rt/types.h $(SEED) $(ASSEMBLER)
 	@mkdir -p $$(@D)
-	$(SEED) --target=$(1)-linux-gnu -std=c11 -pedantic-errors -S -o $$(@:.o=.s) $$<
+	$(SEED) --target=$(1)-linux-gnu -std=c11 -S -o $$(@:.o=.s) $$<
 	awk '{ print } $$$$1 == ".global" { print ".hidden " $$$$2 }' $$(@:.o=.s) > $$(@:.o=.hidden.s)
 	$(ASSEMBLER) --target=$(1)-linux-gnu -o $$@ $$(@:.o=.hidden.s)
 endef
-$(foreach arch,$(RT_ARCHS),$(foreach part,quad quad-complex unwind integer atomic complex,$(eval $(call rt_c,$(arch),$(part)))))
+$(foreach arch,$(RT_ARCHS),$(foreach part,quad quad-complex unwind integer atomic complex memory,$(eval $(call rt_c,$(arch),$(part)))))
+define rt_public_c
+$(RUNTIME)/$(1)/$(2).o: src/rt/$(2).c src/rt/types.h $(SEED) $(ASSEMBLER)
+	@mkdir -p $$(@D)
+	$(SEED) --target=$(1)-linux-gnu -std=c11 -S -o $$(@:.o=.s) $$<
+	$(ASSEMBLER) --target=$(1)-linux-gnu -o $$@ $$(@:.o=.s)
+endef
+$(foreach arch,$(RT_ARCHS),$(foreach part,atomic_api,$(eval $(call rt_public_c,$(arch),$(part)))))
 $(foreach arch,$(RT_ARCHS),$(RUNTIME)/$(arch)/integer.o): src/int128.h src/int128_math.h src/int128_float.h
 $(foreach arch,$(RT_ARCHS),$(RUNTIME)/$(arch)/atomic.o): src/atomic.h
+$(foreach arch,$(RT_ARCHS),$(RUNTIME)/$(arch)/atomic_api.o): include/stdatomic.h
 $(foreach arch,$(RT_ARCHS),$(RUNTIME)/$(arch)/complex.o): src/complex_ops.h include/float.h
 
 $(foreach arch,$(RT_ARCHS),$(RUNTIME)/$(arch)/quad.o): src/quad_bits.h src/int128_float.h src/int128_math.h
@@ -131,7 +142,7 @@ $(RUNTIME)/%/atomic-arch.o: src/rt/atomic-%.s $(ASSEMBLER)
 	$(ASSEMBLER) --target=$*-linux-gnu -o $@ $<
 
 $(RUNTIME)/aarch64/libmccrt.a: $(RUNTIME)/aarch64/atomics.o
-$(RUNTIME)/%/libmccrt.a: $(addprefix $(RUNTIME)/%/,quad.o quad-complex.o fp.o integer.o unwind.o frame.o atomic.o atomic-arch.o complex.o)
+$(RUNTIME)/%/libmccrt.a: $(addprefix $(RUNTIME)/%/,quad.o quad-complex.o fp.o integer.o unwind.o frame.o atomic.o atomic-arch.o complex.o memory.o atomic_api.o)
 	@mkdir -p $(@D)
 	rm -f $@.tmp
 	$(AR) rcs $@.tmp $^
@@ -155,6 +166,9 @@ check-strict: $(PROGRAM)
 
 check-extended: $(PROGRAM)
 	python3 c-testsuite-extended/check.py $(PROGRAM)
+
+check-c11-regressions: $(PROGRAM)
+	python3 tests/check_c11_regressions.py $(PROGRAM)
 
 check-bootstrap:
 	python3 c-testsuite-extended/bootstrap.py

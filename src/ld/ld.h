@@ -7,7 +7,7 @@ typedef struct {
     ElfOptions elf;
     Strings libraries, runpaths;
     const char *entry, *root, *interpreter, *soname;
-    bool shared, pie, export_all;
+    bool shared, pie, export_all, static_libc;
 } LinkOptions;
 
 typedef struct Linker Linker;

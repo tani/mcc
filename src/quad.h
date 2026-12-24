@@ -9,6 +9,6 @@ typedef __mcc_float128 Float128;
 __extension__ typedef _Float128 Float128;
 #endif
 
-void __mcc_quad_complex_binary(void *, const void *, const void *, bool);
+void __mcc_quad_complex_binary(void *, const void *, const void *, bool, bool);
 
 #endif

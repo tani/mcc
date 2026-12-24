@@ -9,8 +9,7 @@
         pkgs = nixpkgs.legacyPackages.${system};
       in {
         default = (pkgs.mkShell.override { stdenv = pkgs.gccStdenv; }) {
-          nativeBuildInputs = with pkgs; [ bison flex python3 wasmtime ];
-          buildInputs = [ pkgs.gtest ];
+          nativeBuildInputs = with pkgs; [ bison flex python3 ];
           MCC_SYSTEM_INCLUDE = "${nixpkgs.lib.getDev pkgs.glibc}/include";
           MCC_SYSTEM_LIB = "${pkgs.glibc}/lib";
           MCC_STATIC_LIB = "${pkgs.glibc.static}/lib";

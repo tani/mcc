@@ -563,17 +563,14 @@ static uintptr_t instruction(const UnwindContext *ctx)
 uintptr_t _Unwind_GetCFA(UnwindContext *ctx) { return ctx->cfa; }
 uintptr_t _Unwind_GetIP(UnwindContext *ctx) { return ctx->regs[PC]; }
 
-int _Unwind_Backtrace(Trace trace, void *argument)
+static int backtrace_frames(UnwindContext *ctx, Trace trace, void *argument)
 {
-    UnwindContext ctx = {0};
-    mcc_capture_frame(ctx.regs);
-    ctx.cfa = ctx.regs[STACK];
     for (;;) {
-        if (trace(&ctx, argument) != NO_REASON)
+        if (trace(ctx, argument) != NO_REASON)
             break;
-        uintptr_t pc = instruction(&ctx);
+        uintptr_t pc = instruction(ctx);
         Frame frame;
-        if (!(find_frame(pc, &frame) ? step(&ctx, &frame, pc) : signal_frame(&ctx)))
+        if (!(find_frame(pc, &frame) ? step(ctx, &frame, pc) : signal_frame(ctx)))
             break;
     }
     return END_OF_STACK;
@@ -616,14 +613,49 @@ static int forced_unwind(UnwindException *exception, UnwindContext *ctx, bool re
     }
 }
 
-int _Unwind_ForcedUnwind(UnwindException *exception, Stop stop, void *argument)
+static int forced_unwind_entry(UnwindContext *ctx, UnwindException *exception,
+                               Stop stop, void *argument)
+{
+    ctx->cfa = ctx->regs[STACK];
+    exception->stop = stop;
+    exception->argument = argument;
+    return forced_unwind(exception, ctx, false);
+}
+
+#if defined(__aarch64__)
+int mcc_unwind_backtrace_worker(UnwindContext *ctx, Trace trace, void *argument)
+{
+    ctx->cfa = ctx->regs[STACK];
+    return backtrace_frames(ctx, trace, argument);
+}
+
+int mcc_unwind_forced_unwind_worker(UnwindContext *ctx, UnwindException *exception,
+                                    Stop stop, void *argument)
+{
+    return forced_unwind_entry(ctx, exception, stop, argument);
+}
+
+_Noreturn void mcc_unwind_resume_worker(UnwindContext *ctx, UnwindException *exception)
+{
+    ctx->cfa = ctx->regs[STACK];
+    if (exception->stop)
+        forced_unwind(exception, ctx, true);
+    abort();
+}
+#else
+int _Unwind_Backtrace(Trace trace, void *argument)
 {
     UnwindContext ctx = {0};
     mcc_capture_frame(ctx.regs);
     ctx.cfa = ctx.regs[STACK];
-    exception->stop = stop;
-    exception->argument = argument;
-    return forced_unwind(exception, &ctx, false);
+    return backtrace_frames(&ctx, trace, argument);
+}
+
+int _Unwind_ForcedUnwind(UnwindException *exception, Stop stop, void *argument)
+{
+    UnwindContext ctx = {0};
+    mcc_capture_frame(ctx.regs);
+    return forced_unwind_entry(&ctx, exception, stop, argument);
 }
 
 _Noreturn void _Unwind_Resume(UnwindException *exception)
@@ -635,6 +667,7 @@ _Noreturn void _Unwind_Resume(UnwindException *exception)
         forced_unwind(exception, &ctx, true);
     abort();
 }
+#endif
 
 int __gcc_personality_v0(int version, int actions, uint64_t exception_class,
                         UnwindException *exception, UnwindContext *ctx)

@@ -2,7 +2,6 @@
 #include "parser.h"
 #include "int128_math.h"
 #include "int128_float.h"
-#include "complex_ops.h"
 #include "quad.h"
 
 #include <ctype.h>
@@ -35,11 +34,8 @@ struct Scope {
 struct EnumDefinition {
     EnumDefinition *previous;
     Type *type;
-    Type *last_constant_type;
-    Symbols constants;
-    Loc loc;
-    Integer128 next, largest, negative_magnitude;
-    bool next_negative, next_overflow, has_wide_value;
+    int64_t next;
+    bool negative;
 };
 
 static Symbol *frame_local(Context *, Symbol *, const char *, Type *, Loc);
@@ -56,7 +52,7 @@ static Type *type(Context *c, TypeKind kind, unsigned size, unsigned align)
 Type *type_int(Context *c, unsigned rank, bool uns)
 {
     const Target *t = c->target;
-    unsigned sizes[] = {1, t->char_size, t->short_size, t->int_size, t->long_size, t->long_long_size, 16};
+    unsigned sizes[] = {1, t->char_size, t->short_size, t->int_size, t->long_size, t->long_long_size};
     Type *result = type(c, rank ? TY_INT : TY_BOOL, sizes[rank], sizes[rank]);
     result->rank = rank;
     result->uns = uns || !rank;
@@ -83,10 +79,25 @@ Type *pointer(Context *c, Type *base)
     return t;
 }
 
+static bool contains_flexible_array(Type *t)
+{
+    if (t->kind == TY_STRUCT && t->members.len) {
+        Type *last = t->members.data[t->members.len - 1].type;
+        return last->kind == TY_ARRAY && !last->complete;
+    }
+    if (t->kind == TY_UNION)
+        for (size_t i = 0; i < t->members.len; i++)
+            if (contains_flexible_array(t->members.data[i].type))
+                return true;
+    return false;
+}
+
 static Type *array(Context *c, Type *base, size_t length, bool complete, Loc loc)
 {
     if (base->kind == TY_VOID || base->kind == TY_FUNC || !base->complete)
         error(c, loc, "invalid array element type");
+    if (contains_flexible_array(base))
+        error(c, loc, "array element type contains a flexible array member");
     if (base->size % base->align)
         error(c, loc, "array element size is not a multiple of its alignment");
     if (length && base->size > UINT_MAX / length) {
@@ -164,7 +175,8 @@ static bool compatible(Type *a, Type *b, bool check_qualifiers)
         for (size_t i = 0; i < a->members.len; i++) {
             Type *left = a->members.data[i].type;
             Type *right = b->members.data[i].type;
-            if (!compatible(left, right, false))
+            if (((left->qualifiers ^ right->qualifiers) & S_ATOMIC) ||
+                !compatible(left, right, false))
                 return false;
         }
         return true;
@@ -172,6 +184,41 @@ static bool compatible(Type *a, Type *b, bool check_qualifiers)
     default: return a->size == b->size && a->uns == b->uns && a->rank == b->rank &&
                     a->plain_char == b->plain_char &&
                     a->private_quad == b->private_quad;
+    }
+}
+
+/* Typedef redeclarations require the same type, which is stricter than the
+   compatibility used for objects and functions. */
+static bool identical_type(Type *a, Type *b, bool check_qualifiers)
+{
+    if (a == b)
+        return true;
+    if (!a || !b || a->kind != b->kind || a->enumeration != b->enumeration ||
+        (check_qualifiers && a->qualifiers != b->qualifiers))
+        return false;
+    if (a->enumeration)
+        return a->base == b->base;
+    switch (a->kind) {
+    case TY_PTR: return identical_type(a->base, b->base, true);
+    case TY_COMPLEX: return identical_type(a->base, b->base, false);
+    case TY_ARRAY:
+        return a->complete == b->complete && (!a->complete || a->length == b->length) &&
+               identical_type(a->base, b->base, true);
+    case TY_FUNC:
+        if (!identical_type(a->base, b->base, true) || a->prototype != b->prototype)
+            return false;
+        if (!a->prototype)
+            return true;
+        if (a->variadic != b->variadic || a->members.len != b->members.len)
+            return false;
+        for (size_t i = 0; i < a->members.len; i++)
+            if (((a->members.data[i].type->qualifiers ^ b->members.data[i].type->qualifiers) & S_ATOMIC) ||
+                !identical_type(a->members.data[i].type, b->members.data[i].type, false))
+                return false;
+        return true;
+    case TY_STRUCT: case TY_UNION: return a->base && a->base == b->base;
+    default: return a->size == b->size && a->uns == b->uns && a->rank == b->rank &&
+                    a->plain_char == b->plain_char && a->private_quad == b->private_quad;
     }
 }
 
@@ -253,8 +300,8 @@ static void update_qualified_types(Type *definition)
 
 Type *atomic_type(Context *c, Type *t, Loc loc)
 {
-    if (t->qualifiers || t->variable_size || t->kind == TY_ARRAY || t->kind == TY_FUNC || t->kind == TY_VOID) {
-        error(c, loc, "_Atomic requires an unqualified object type");
+    if (t->qualifiers || t->variable_size || t->kind == TY_ARRAY || t->kind == TY_FUNC) {
+        error(c, loc, "_Atomic requires an unqualified non-array, non-function type");
         return t;
     }
     return qualified(c, t, S_ATOMIC);
@@ -262,6 +309,8 @@ Type *atomic_type(Context *c, Type *t, Loc loc)
 
 static void check_restrict(Context *c, Type *t, unsigned qualifiers, Loc loc)
 {
+    while (t->kind == TY_ARRAY)
+        t = t->base;
     if ((qualifiers & S_RESTRICT) && (t->kind != TY_PTR || t->base->kind == TY_FUNC))
         error(c, loc, "restrict requires a pointer to an object or incomplete type");
 }
@@ -280,7 +329,23 @@ static Type *composite_type(Context *c, Type *a, Type *b, bool expression)
         return result;
     }
     case TY_ARRAY: {
-        Type *shape = a->complete ? a : b;
+        Type *shape;
+        /* Prefer a known constant size, then a constant outer bound so that
+           recursive element composition can also yield a fixed-size array. */
+        if (a->complete && !a->variable_size)
+            shape = a;
+        else if (b->complete && !b->variable_size)
+            shape = b;
+        else if (a->complete && !a->variable_bound && !a->array_star)
+            shape = a;
+        else if (b->complete && !b->variable_bound && !b->array_star)
+            shape = b;
+        else if (a->complete && !a->array_star)
+            shape = a;
+        else if (b->complete && !b->array_star)
+            shape = b;
+        else
+            shape = a->complete ? a : b;
         Type *base = composite_type(c, a->base, b->base, expression);
         if (shape->base == base)
             return shape;
@@ -288,6 +353,15 @@ static Type *composite_type(Context *c, Type *a, Type *b, bool expression)
         *result = *shape;
         result->base = base;
         result->align = base->align;
+        if (shape->length && base->size > UINT_MAX / shape->length) {
+            error(c, (Loc){0}, "array size is too large");
+            result->size = 0;
+        } else {
+            result->size = (unsigned)(base->size * shape->length);
+        }
+        result->variable_size = shape->variable_bound || shape->array_star || base->variable_size;
+        if (!result->variable_size)
+            result->runtime_size = NULL;
         return result;
     }
     case TY_FUNC: {
@@ -339,10 +413,10 @@ Type *spec_type(Context *c, Specs s, Loc loc)
     unsigned f = s.flags & (S_CONST - 1u);
     bool complex = (s.flags & S_COMPLEX) != 0;
     Type *t = s.type;
-    if (s.flags & S_ENUM_FORWARD)
-        error(c, loc, "a fixed enum forward declaration must stand alone");
     if (((s.flags & (S_TYPEDEF | S_EXTERN | S_STATIC | S_AUTO | S_REGISTER)) &
          ((s.flags & (S_TYPEDEF | S_EXTERN | S_STATIC | S_AUTO | S_REGISTER)) - 1)) != 0)
+        error(c, loc, "conflicting storage classes");
+    if ((s.flags & S_THREAD) && (s.flags & (S_TYPEDEF | S_AUTO | S_REGISTER)))
         error(c, loc, "conflicting storage classes");
     if (!t) {
         bool uns = f & S_UNSIGNED;
@@ -379,8 +453,8 @@ Type *spec_type(Context *c, Specs s, Loc loc)
     }
     unsigned qualifiers = s.flags & S_QUALIFIERS;
     check_restrict(c, t, qualifiers, loc);
-    if ((qualifiers & S_ATOMIC) && (t->kind == TY_ARRAY || t->kind == TY_FUNC || t->kind == TY_VOID)) {
-        error(c, loc, "_Atomic cannot qualify an array, function, or void");
+    if ((qualifiers & S_ATOMIC) && (t->kind == TY_ARRAY || t->kind == TY_FUNC)) {
+        error(c, loc, "_Atomic cannot qualify an array or function");
         return t;
     }
     return qualified(c, t, t->qualifiers | qualifiers);
@@ -400,7 +474,7 @@ Decl *decl_name(Decl *d)
     return d;
 }
 
-Type *apply_decl(Context *c, Type *base, Decl *d)
+static Type *apply_decl(Context *c, Type *base, Decl *d, bool parameter)
 {
     if (!d)
         return base;
@@ -413,11 +487,18 @@ Type *apply_decl(Context *c, Type *base, Decl *d)
         check_restrict(c, t, t->qualifiers, d->loc);
         break;
     case D_ARRAY: {
+        if ((d->array_static || d->qualifiers) &&
+            (!parameter || (d->inner && d->inner->kind != D_NAME)))
+            error(c, d->loc, "array parameter qualifiers and static require the outermost parameter array");
         uint64_t count = 0;
-        bool variable = d->bound && !constant_int(c, d->bound, &count);
-        if (variable && integer_type(d->bound->type) && c->dialect.standard == C90)
-            warning_at(c, WARNING_PEDANTIC, d->loc, "ISO C90 forbids variable length arrays");
-        if (variable && !integer_type(d->bound->type))
+        bool constant_bound = d->bound && integer_constant_operands(c, d->bound);
+        bool counted = constant_bound && constant_int(c, d->bound, &count);
+        bool variable = d->bound && !counted;
+        if (constant_bound && !counted) {
+            error(c, d->loc, "array bound is not a valid integer constant expression");
+            count = 0;
+            variable = false;
+        } else if (variable && !integer_type(d->bound->type))
             error(c, d->loc, "array bound must be an integer expression");
         else if (!variable && d->bound && (int64_t)count <= 0) {
             error(c, d->loc, "array bound must be positive");
@@ -448,16 +529,27 @@ Type *apply_decl(Context *c, Type *base, Decl *d)
             !t->members.data[0].name && !t->variadic)
             t->members.len = 0;
         for (size_t i = 0; i < t->members.len; i++)
-            if (t->members.data[i].type->kind == TY_VOID)
+            if (t->members.data[i].type->kind == TY_VOID &&
+                (t->members.len != 1 || t->variadic))
                 error(c, d->loc, "parameter cannot have void type");
         break;
     }
-    return apply_decl(c, t, d->inner);
+    return apply_decl(c, t, d->inner, parameter);
+}
+
+static Type *declarator_type(Context *c, Specs s, Decl *d, Loc loc, bool parameter, Decl *definition)
+{
+    if (s.record_tag && s.type->kind != (s.record_tag_union ? TY_UNION : TY_STRUCT))
+        error(c, loc, "tag '%s' used with the wrong aggregate kind", s.record_tag);
+    for (Decl *part = d; part; part = part->inner)
+        if (part->kind == D_FUNCTION && part->old_style && part != definition)
+            error(c, part->loc, "identifier list is only permitted in a function definition");
+    return apply_decl(c, spec_type(c, s, loc), d, parameter);
 }
 
 Type *declaration_type(Context *c, Specs s, Decl *d, Loc loc)
 {
-    return apply_decl(c, spec_type(c, s, loc), d);
+    return declarator_type(c, s, d, loc, false, NULL);
 }
 
 void enter_scope(Context *c)
@@ -476,6 +568,17 @@ void enter_parameter_scope(Context *c)
 void leave_scope(Context *c)
 {
     c->scope = c->scope->parent;
+}
+
+void check_for_declaration(Context *c, Loc loc)
+{
+    if (c->scope->tags.len)
+        error(c, loc, "for declaration may only declare automatic or register objects");
+    for (size_t i = 0; i < c->scope->names.len; i++) {
+        Symbol *s = c->scope->names.data[i];
+        if (!s->local || s->is_typedef || s->enum_constant || s->type->kind == TY_FUNC)
+            error(c, loc, "for declaration may only declare automatic or register objects");
+    }
 }
 
 static Symbol *find_in(Scope *scope, const char *name)
@@ -517,15 +620,11 @@ static Symbol *symbol(Context *c, const char *name, Type *t, Loc loc)
     return s;
 }
 
-Type *enum_type(Context *c, const char *name, Type *underlying, bool definition, Loc loc)
+Type *enum_type(Context *c, const char *name, bool definition, Loc loc)
 {
     Type *t = NULL;
-    if (underlying && (!integer_type(underlying) || underlying->enumeration)) {
-        error(c, loc, "invalid enum underlying type");
-        underlying = type_int(c, 3, false);
-    }
     if (name) {
-        for (Scope *s = c->scope; s && !t; s = (definition || underlying) ? NULL : s->parent)
+        for (Scope *s = c->scope; s && !t; s = definition ? NULL : s->parent)
             for (size_t i = 0; i < s->tags.len; i++)
                 if (equal(s->tags.data[i].name, name)) {
                     t = s->tags.data[i].type;
@@ -534,27 +633,25 @@ Type *enum_type(Context *c, const char *name, Type *underlying, bool definition,
     }
     if (t && (!t->enumeration || (definition && t->enum_defined))) {
         error(c, loc, "conflicting declaration of enum '%s'", name);
-        return underlying ? underlying : type_int(c, 3, false);
+        return type_int(c, 3, false);
     }
-    if (t && ((underlying && (!t->fixed_enum || !same_type(t, underlying))) ||
-              (definition && !underlying && t->fixed_enum))) {
-        error(c, loc, "conflicting underlying type for enum '%s'", name);
-        return underlying ? underlying : type_int(c, 3, false);
-    }
-    if (!t && !definition && !underlying) {
+    if (!t && !definition) {
         error(c, loc, "unknown enum tag '%s'", name);
         return type_int(c, 3, false);
     }
+    if (t && !definition && !t->complete) {
+        error(c, loc, "reference to incomplete enum '%s'", name);
+        return t;
+    }
+    if (definition || (!t && name))
+        c->tag_declarations++;
     if (!t) {
-        Type *base = underlying ? unqualified_type(c, underlying) : type_int(c, 3, true);
-        t = type(c, base->kind, base->size, base->align);
-        t->rank = base->rank;
-        t->uns = base->uns;
-        t->plain_char = base->plain_char;
+        t = type(c, TY_INT, c->target->int_size, c->target->int_size);
+        t->rank = 3;
+        t->uns = true;
         t->enumeration = true;
-        t->fixed_enum = underlying != NULL;
         t->base = t;
-        t->complete = t->fixed_enum;
+        t->complete = false;
         if (name) {
             Tag item = {name, t};
             PUSH(c, c->scope->tags, item);
@@ -563,12 +660,11 @@ Type *enum_type(Context *c, const char *name, Type *underlying, bool definition,
     return t;
 }
 
-void begin_enum(Context *c, const char *name, Type *underlying, Loc loc)
+void begin_enum(Context *c, const char *name, Loc loc)
 {
     EnumDefinition *enumeration = alloc(c, sizeof *enumeration);
     enumeration->previous = c->enumeration;
-    enumeration->type = enum_type(c, name, underlying, true, loc);
-    enumeration->loc = loc;
+    enumeration->type = enum_type(c, name, true, loc);
     c->enumeration = enumeration;
 }
 
@@ -579,26 +675,11 @@ Type *end_enum(Context *c)
     Type *t = enumeration->type;
     if (!t->enumeration)
         return t;
-    if (!t->fixed_enum) {
-        bool negative = wide_nonzero(enumeration->negative_magnitude);
-        Type *base = NULL;
-        for (unsigned rank = 3; rank <= 6; rank++) {
-            base = type_int(c, rank, !negative);
-            unsigned width = base->size * CHAR_BIT;
-            if (wide_compare(enumeration->largest, wide_limit(width, negative, false), true) <= 0 &&
-                wide_compare(enumeration->negative_magnitude, wide_limit(width, negative, true), true) <= 0)
-                break;
-            if (rank == 6)
-                error(c, enumeration->loc, "enum values require an integer wider than 128 bits");
-        }
-        t->rank = base->rank;
-        t->uns = base->uns;
-        t->size = base->size;
-        t->align = base->align;
-        if (enumeration->has_wide_value)
-            for (size_t i = 0; i < enumeration->constants.len; i++)
-                enumeration->constants.data[i]->type = t;
-    }
+    Type *base = type_int(c, 3, !enumeration->negative);
+    t->rank = base->rank;
+    t->uns = base->uns;
+    t->size = base->size;
+    t->align = base->align;
     t->complete = t->enum_defined = true;
     update_qualified_types(t);
     return t;
@@ -653,6 +734,36 @@ static void layout_record(Context *c, Type *t, Loc loc)
     update_qualified_types(t);
 }
 
+static bool has_named_members(Type *t)
+{
+    if (t->kind != TY_STRUCT && t->kind != TY_UNION)
+        return false;
+    for (size_t i = 0; i < t->members.len; i++) {
+        Member member = t->members.data[i];
+        if (member.name || (!member.bit_field && has_named_members(member.type)))
+            return true;
+    }
+    return false;
+}
+
+static void collect_member_names(Context *c, Members *members, Strings *names, Loc loc)
+{
+    for (size_t i = 0; i < members->len; i++) {
+        Member member = members->data[i];
+        if (member.name) {
+            for (size_t j = 0; j < names->len; j++)
+                if (equal(member.name, names->data[j])) {
+                    error(c, loc, "duplicate member '%s'", member.name);
+                    break;
+                }
+            PUSH(c, *names, member.name);
+        } else if (!member.bit_field &&
+                   (member.type->kind == TY_STRUCT || member.type->kind == TY_UNION)) {
+            collect_member_names(c, &member.type->members, names, loc);
+        }
+    }
+}
+
 Type *record_type(Context *c, bool is_union, const char *tag, Members *members, Loc loc)
 {
     TypeKind kind = is_union ? TY_UNION : TY_STRUCT;
@@ -672,6 +783,7 @@ Type *record_type(Context *c, bool is_union, const char *tag, Members *members, 
         if (tag) {
             Tag item = {tag, t};
             PUSH(c, c->scope->tags, item);
+            c->tag_declarations++;
         }
     } else if (t->kind != kind) {
         error(c, loc, "tag '%s' used with the wrong aggregate kind", tag);
@@ -683,29 +795,60 @@ Type *record_type(Context *c, bool is_union, const char *tag, Members *members, 
         error(c, loc, "redefinition of aggregate '%s'", tag);
         return t;
     }
+    Strings visible_names = {0};
+    collect_member_names(c, members, &visible_names, loc);
+    bool has_prior_named_member = false;
     for (size_t i = 0; i < members->len; i++) {
         Member *m = &members->data[i];
         if (!m->name && !m->bit_field && m->type->kind != TY_STRUCT && m->type->kind != TY_UNION)
             error(c, loc, "unnamed member must be a structure or union");
-        for (size_t j = 0; j < i; j++)
-            if (m->name && members->data[j].name && equal(m->name, members->data[j].name))
-                error(c, loc, "duplicate member '%s'", m->name);
         if (variably_modified(m->type)) {
             error(c, loc, "member '%s' has variably modified type", m->name);
             return t;
         }
-        bool flexible = m->type->kind == TY_ARRAY && !m->type->complete && !is_union && i &&
-                        i + 1 == members->len;
+        if (!is_union && contains_flexible_array(m->type))
+            error(c, loc, "structure member contains a flexible array member");
+        bool flexible = m->type->kind == TY_ARRAY && !m->type->complete && !is_union &&
+                        has_prior_named_member && m->name && i + 1 == members->len;
         if (m->type->kind == TY_VOID || m->type->kind == TY_FUNC ||
             (!m->type->complete && !flexible)) {
             error(c, loc, "member '%s' has an incomplete or invalid type", m->name);
             return t;
         }
+        if (m->name || (!m->bit_field && has_named_members(m->type)))
+            has_prior_named_member = true;
     }
     t->members = *members;
     t->complete = true;
     layout_record(c, t, loc);
     return t;
+}
+
+Type *record_reference(Context *c, bool is_union, const char *tag, Loc loc)
+{
+    for (Scope *s = c->scope; s; s = s->parent)
+        for (size_t i = 0; i < s->tags.len; i++)
+            if (equal(s->tags.data[i].name, tag))
+                return s->tags.data[i].type;
+    return record_type(c, is_union, tag, NULL, loc);
+}
+
+void begin_record_definition(Context *c, bool is_union, const char *tag, Loc loc)
+{
+    if (!tag)
+        return;
+    c->tag_declarations++;
+    TypeKind kind = is_union ? TY_UNION : TY_STRUCT;
+    for (size_t i = 0; i < c->scope->tags.len; i++)
+        if (equal(c->scope->tags.data[i].name, tag)) {
+            if (c->scope->tags.data[i].type->kind != kind)
+                error(c, loc, "tag '%s' used with the wrong aggregate kind", tag);
+            return;
+        }
+    Type *t = type(c, kind, 0, 1);
+    t->base = t;
+    t->complete = false;
+    PUSH(c, c->scope->tags, ((Tag){tag, t}));
 }
 
 static unsigned requested_alignment(Context *c, Specs s, Type *t, Loc loc)
@@ -722,17 +865,31 @@ static void apply_noreturn(Context *c, Type *t, Specs *specs, bool parameter, Lo
         error(c, loc, "_Noreturn is only permitted on function declarations");
 }
 
+static void check_main_specifiers(Context *c, const char *name, Type *t, Specs specs, Loc loc)
+{
+    if (!c->freestanding && t->kind == TY_FUNC && equal(name, "main") &&
+        ((specs.flags & S_INLINE) || specs.noreturn_specifier))
+        error(c, loc, "function specifier is not permitted on main in a hosted environment");
+}
+
 void add_member(Context *c, Members *list, Specs s, Decl *d, bool parameter, Loc loc)
 {
     Decl *name = decl_name(d);
     Member m = {.name = name ? name->name : NULL};
-    m.type = declaration_type(c, s, d, loc);
+    if (parameter && (s.flags & (S_TYPEDEF | S_EXTERN | S_STATIC | S_AUTO | S_THREAD | S_INLINE)))
+        error(c, loc, "invalid storage class or function specifier in parameter declaration");
+    if (!parameter && (s.flags & (S_TYPEDEF | S_EXTERN | S_STATIC | S_AUTO | S_REGISTER | S_THREAD | S_INLINE)))
+        error(c, loc, "storage class or function specifier is not permitted in a member declaration");
+    m.type = declarator_type(c, s, d, loc, parameter, NULL);
+    if (parameter && m.type->kind == TY_VOID &&
+        (m.type->qualifiers || (s.flags & S_REGISTER)))
+        error(c, loc, "void parameter cannot be qualified or have a storage class");
     apply_noreturn(c, m.type, &s, parameter, loc);
     if (d && d->bit_width) {
         uint64_t width = 0;
         m.bit_field = true;
         if (!integer_type(m.type) || (m.type->qualifiers & S_ATOMIC) ||
-            !constant_int(c, d->bit_width, &width) ||
+            !integer_constant_operands(c, d->bit_width) || !constant_int(c, d->bit_width, &width) ||
             width > (m.type->kind == TY_BOOL ? 1u : m.type->size * 8) || (!width && m.name))
             error(c, loc, "invalid bit-field width or type");
         else
@@ -754,7 +911,7 @@ void add_parameter(Context *c, Decl *function, Specs specs, Decl *d, Loc loc)
     if (m->type->kind == TY_ARRAY) {
         m->parameter_array = m->type;
         m->type = pointer(c, m->parameter_array->base);
-        m->type->qualifiers = m->parameter_array->qualifiers;
+        set_qualifiers(m->type, m->parameter_array->qualifiers);
     } else if (m->type->kind == TY_FUNC) {
         m->type = pointer(c, m->type);
     }
@@ -768,6 +925,83 @@ void add_parameter(Context *c, Decl *function, Specs specs, Decl *d, Loc loc)
     m->parameter = symbol(c, m->name, m->type, loc);
     m->parameter->register_storage = (specs.flags & S_REGISTER) != 0;
     PUSH(c, c->scope->names, m->parameter);
+}
+
+void add_old_parameter(Context *c, Decl *function, Token token)
+{
+    for (size_t i = 0; i < function->params.len; i++)
+        if (equal(function->params.data[i].name, token.text)) {
+            error(c, token.loc, "duplicate parameter name '%s'", token.text);
+            return;
+        }
+    Type *t = type_int(c, 3, false);
+    Symbol *parameter = symbol(c, token.text, t, token.loc);
+    Member member = {.name = token.text, .type = t, .parameter = parameter};
+    PUSH(c, function->params, member);
+}
+
+static Symbol *global(Context *, const char *, Type *, unsigned, unsigned, Loc);
+
+void begin_old_parameters(Context *c, Specs specs, Decl *declarator, Loc loc)
+{
+    Decl *function = NULL;
+    for (Decl *d = declarator; d; d = d->inner)
+        if (d->kind == D_FUNCTION)
+            function = d;
+    c->old_function = function && function->old_style ? function : NULL;
+    if (c->old_function) {
+        Type *t = declarator_type(c, specs, declarator, loc, false, function);
+        Decl *name = decl_name(declarator);
+        if (t->kind == TY_FUNC && name)
+            global(c, name->name, t, specs.flags, 0, loc);
+        c->scope = function->parameter_scope;
+        c->scope->parameters = false;
+    }
+}
+
+void declare_old_parameter(Context *c, Specs specs, Decl *d, Loc loc)
+{
+    if (!c->old_function) {
+        error(c, loc, "parameter declarations require an identifier list");
+        return;
+    }
+    Decl *name = decl_name(d);
+    Member *member = NULL;
+    for (size_t j = 0; name && j < c->old_function->params.len; j++)
+        if (equal(c->old_function->params.data[j].name, name->name)) {
+            member = &c->old_function->params.data[j];
+            break;
+        }
+    if (!member || member->old_declared) {
+        error(c, loc, "unknown or duplicate parameter declaration");
+        return;
+    }
+    Members result = {0};
+    add_member(c, &result, specs, d, true, loc);
+    Type *t = result.data[0].type;
+    if (t->kind == TY_ARRAY) {
+        member->parameter_array = t;
+        t = pointer(c, t->base);
+        set_qualifiers(t, member->parameter_array->qualifiers);
+    } else if (t->kind == TY_FUNC) {
+        t = pointer(c, t);
+    }
+    member->type = member->parameter->type = t;
+    member->parameter->register_storage = (specs.flags & S_REGISTER) != 0;
+    member->old_declared = true;
+    PUSH(c, c->scope->names, member->parameter);
+}
+
+void finish_old_parameters(Context *c)
+{
+    if (!c->old_function)
+        return;
+    for (size_t i = 0; i < c->old_function->params.len; i++)
+        if (!c->old_function->params.data[i].old_declared)
+            error(c, c->old_function->loc, "parameter '%s' has no declaration",
+                  c->old_function->params.data[i].name);
+    leave_scope(c);
+    c->old_function = NULL;
 }
 
 Decl *finish_parameters(Context *c, Decl *function)
@@ -876,12 +1110,10 @@ Node *integer(Context *c, Loc loc, uint64_t value, Type *t)
     Node *n = node(c, N_INT, loc, NULL, NULL);
     n->type = t;
     n->integer = value;
-    if (integer128(t) && !t->uns && value >> 63)
-        n->integer_high = UINT64_MAX;
     return n;
 }
 
-static unsigned escape(Context *c, const char **text, Loc loc)
+static unsigned escape(Context *c, const char **text, Loc loc, unsigned limit)
 {
     const unsigned char *p = (const unsigned char *)*text;
     unsigned value = *p++;
@@ -908,25 +1140,34 @@ static unsigned escape(Context *c, const char **text, Loc loc)
                 value = value * 16 + digit;
                 p++;
             }
-            if (value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff))
+            if ((value < 0xa0 && value != 0x24 && value != 0x40 && value != 0x60) ||
+                value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff))
                 error(c, loc, "invalid universal character name");
             break;
         }
-        case 'x':
+        case 'x': {
             value = 0;
+            bool too_large = false;
             if (!isxdigit(*p))
                 error(c, loc, "expected hexadecimal escape digits");
             while (isxdigit(*p)) {
                 unsigned digit = isdigit(*p) ? *p - '0' : tolower(*p) - 'a' + 10;
+                if (value > (limit - digit) / 16)
+                    too_large = true;
                 value = value * 16 + digit;
                 p++;
             }
+            if (too_large)
+                error(c, loc, "escape sequence out of range");
             break;
+        }
         default:
             if (value >= '0' && value <= '7') {
                 value -= '0';
                 for (int i = 0; i < 2 && *p >= '0' && *p <= '7'; i++)
                     value = value * 8 + *p++ - '0';
+                if (value > limit)
+                    error(c, loc, "escape sequence out of range");
             } else {
                 error(c, loc, "unsupported escape sequence");
             }
@@ -966,6 +1207,102 @@ static unsigned utf8(Context *c, const char **text, Loc loc)
     return value;
 }
 
+static unsigned encode_utf8(unsigned cp, unsigned char bytes[4])
+{
+    if (cp <= 0x7f) {
+        bytes[0] = (unsigned char)cp;
+        return 1;
+    }
+    unsigned count = cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+    bytes[0] = (unsigned char)(((0xffu << (8 - count)) & 0xffu) | (cp >> (6 * (count - 1))));
+    for (unsigned i = 1; i < count; i++)
+        bytes[i] = (unsigned char)(0x80u | ((cp >> (6 * (count - i - 1))) & 0x3f));
+    return count;
+}
+
+/* Round hexadecimal literals directly to the target format. Converting through
+   another floating type can introduce double rounding or depend on host libc. */
+static Integer128 hex_float_literal(const char *text, unsigned format)
+{
+    unsigned precision = wide_fp_precision(format), bias = wide_fp_bias(format);
+    int min_normal = 1 - (int)bias;
+    int min_subnormal = min_normal - (int)precision + 1;
+    const char *end = strpbrk(text, "pP");
+    if (!end)
+        return (Integer128){0, 0};
+    int64_t exponent = strtoll(end + 1, NULL, 10);
+    /* Digits before or after the point can offset a very large exponent. */
+    int64_t limit = (int64_t)(end - text) * 4 + 20000;
+    if (exponent > limit) exponent = limit;
+    if (exponent < -limit) exponent = -limit;
+    const char *first = NULL;
+    int64_t digits = 0, before = 0, first_index = 0;
+    unsigned top = 0;
+    bool point = false;
+    for (const char *p = text + 2; p < end; p++) {
+        if (*p == '.') {
+            point = true;
+            continue;
+        }
+        unsigned digit = isdigit((unsigned char)*p) ? (unsigned)(*p - '0') :
+                         (unsigned)(tolower((unsigned char)*p) - 'a' + 10);
+        if (!first && digit) {
+            first = p;
+            first_index = digits;
+            while (digit >> (top + 1)) top++;
+        }
+        digits++;
+        if (!point) before++;
+    }
+    if (!first)
+        return (Integer128){0, 0};
+    exponent += 4 * (before - first_index - 1) + top;
+    if (exponent > (int64_t)bias) {
+        if (format == 10)
+            return (Integer128){UINT64_C(1) << 63, 2 * bias + 1};
+        return wide_shift_left((Integer128){2 * bias + 1, 0}, precision - 1);
+    }
+    if (exponent < (int64_t)min_subnormal - 1)
+        return (Integer128){0, 0};
+    int keep = exponent < min_normal ? (int)(exponent - min_subnormal + 1) : (int)precision;
+    unsigned biased = exponent < min_normal ? 0 : (unsigned)(exponent + bias);
+    Integer128 significand = {0, 0};
+    int64_t index = 0;
+    bool guard = false, sticky = false;
+    for (const char *p = first; p < end; p++) {
+        if (*p == '.') continue;
+        unsigned digit = isdigit((unsigned char)*p) ? (unsigned)(*p - '0') :
+                         (unsigned)(tolower((unsigned char)*p) - 'a' + 10);
+        for (int bit = p == first ? (int)top : 3; bit >= 0; bit--, index++) {
+            bool value = (digit >> bit) & 1;
+            if (index < keep) {
+                significand = wide_shift_left(significand, 1);
+                significand.lo |= value;
+            }
+            else if (index == keep)
+                guard = value;
+            else
+                sticky |= value;
+        }
+    }
+    if (index < keep)
+        significand = wide_shift_left(significand, (unsigned)(keep - index));
+    if (guard && (sticky || (significand.lo & 1))) {
+        significand = wide_binary(significand, (Integer128){1, 0}, WIDE_ADD, true);
+        if (wide_nonzero(wide_shift_right(significand, precision, true))) {
+            significand = wide_shift_right(significand, 1, true);
+            biased++;
+        } else if (!biased && wide_nonzero(wide_shift_right(significand, precision - 1, true))) {
+            biased = 1;
+        }
+    }
+    if (format == 10)
+        return (Integer128){significand.lo, biased};
+    significand = wide_binary(significand, wide_mask(precision - 1), WIDE_AND, true);
+    return wide_binary(significand, wide_shift_left((Integer128){biased, 0}, precision - 1),
+                       WIDE_OR, true);
+}
+
 Node *literal(Context *c, Token token)
 {
     const char *s = token.text;
@@ -983,14 +1320,33 @@ Node *literal(Context *c, Token token)
             error(c, token.loc, "invalid or unsupported character constant");
         else if (wide) {
             const char *p = s + 1;
-            value = *p == '\\' ? escape(c, &p, token.loc) : utf8(c, &p, token.loc);
-            if (*p != '\'' || (rank == 2 && value > UINT16_MAX))
-                error(c, token.loc, "invalid wide character constant");
+            while (*p && *p != '\'') {
+                value = *p == '\\' ? escape(c, &p, token.loc, rank == 2 ? UINT16_MAX : UINT32_MAX) :
+                                    utf8(c, &p, token.loc);
+                /* The implementation-defined value is the last code unit. */
+                if (rank == 2 && value > UINT16_MAX && value <= 0x10ffff)
+                    value = 0xdc00 + ((value - 0x10000) & 0x3ff);
+            }
         }
         else {
             const char *p = s + 1;
-            while (*p && *p != '\'')
-                value = (value << 8) | (escape(c, &p, token.loc) & 255);
+            unsigned characters = 0;
+            while (*p && *p != '\'') {
+                bool universal = p[0] == '\\' && (p[1] == 'u' || p[1] == 'U');
+                unsigned cp = escape(c, &p, token.loc, UINT8_MAX);
+                if (universal && cp > 0x7f) {
+                    unsigned char bytes[4];
+                    unsigned count = encode_utf8(cp, bytes);
+                    for (unsigned i = 0; i < count; i++)
+                        value = (value << 8) | bytes[i];
+                    characters += count;
+                } else {
+                    value = (value << 8) | (cp & 255);
+                    characters++;
+                }
+            }
+            if (characters == 1 && !c->target->char_unsigned && value >= 128)
+                value = (uint64_t)((int64_t)value - 256);
         }
         return integer(c, token.loc, value, type_int(c, rank, uns));
     }
@@ -1010,12 +1366,17 @@ Node *literal(Context *c, Token token)
         } else {
             real = strtod(s, NULL);
         }
-        if (end == s || *end)
+        if (end == s || *end || (hex && !strpbrk(s, "pP")))
             error(c, token.loc, "invalid floating constant '%s'", s);
         Node *n = node(c, N_FLOAT, token.loc, NULL, NULL);
         n->type = type_float(c, width);
         n->real = real;
-        if (binary128(c->target, n->type)) {
+        if (hex) {
+            Integer128 bits = hex_float_literal(s, floating_format(c->target, n->type));
+            n->integer = bits.lo;
+            n->integer_high = bits.hi;
+            n->flags |= FLOAT_BITS_LITERAL;
+        } else if (binary128(c->target, n->type)) {
 #if defined(__aarch64__)
             Float128 quad = (Float128)real;
 #else
@@ -1034,8 +1395,7 @@ Node *literal(Context *c, Token token)
     unsigned base = 0;
     const char *start = s;
     if (s[0] == '0' && (s[1] == 'b' || s[1] == 'B')) {
-        if (c->dialect.standard < C23)
-            extension(c, token.loc, "binary literal");
+        error(c, token.loc, "binary integer constants are not part of ISO C11");
         start += 2;
         base = 2;
     }
@@ -1047,9 +1407,13 @@ Node *literal(Context *c, Token token)
     if (length < sizeof suffix)
         for (size_t i = 0; i < length; i++)
             suffix[i] = (char)tolower((unsigned char)end[i]);
-    if (length >= sizeof suffix ||
-        (*suffix && !equal(suffix,"u") && !equal(suffix,"l") && !equal(suffix,"ll") &&
-         !equal(suffix,"ul") && !equal(suffix,"lu") && !equal(suffix,"ull") && !equal(suffix,"llu")))
+    bool valid_suffix = length < sizeof suffix &&
+        (!*suffix || equal(suffix, "u") || equal(suffix, "l") || equal(suffix, "ll") ||
+         equal(suffix, "ul") || equal(suffix, "lu") || equal(suffix, "ull") || equal(suffix, "llu"));
+    for (size_t i = 1; i < length; i++)
+        if ((end[i - 1] == 'l' && end[i] == 'L') || (end[i - 1] == 'L' && end[i] == 'l'))
+            valid_suffix = false;
+    if (!valid_suffix)
         error(c, token.loc, "invalid integer suffix in '%s'", s);
     bool uns = strchr(suffix, 'u') != NULL;
     unsigned rank = strstr(suffix, "ll") ? 5 : strchr(suffix, 'l') ? 4 : 3;
@@ -1074,7 +1438,7 @@ static char string_prefix(const char *text)
     return strchr("LuU", text[0]) ? text[0] : 0;
 }
 
-static size_t decode_string(Context *c, Token token, unsigned width, unsigned char *bytes)
+size_t decode_string_literal(Context *c, Token token, unsigned width, unsigned char *bytes)
 {
     char prefix = string_prefix(token.text);
     const char *s = token.text + (prefix == '8' ? 2 : prefix ? 1 : 0);
@@ -1082,12 +1446,13 @@ static size_t decode_string(Context *c, Token token, unsigned width, unsigned ch
     size_t length = 0;
     while (*s && *s != '"') {
         bool universal = s[0] == '\\' && (s[1] == 'u' || s[1] == 'U');
-        unsigned cp = width == 1 || *s == '\\' ? escape(c, &s, token.loc) : utf8(c, &s, token.loc);
+        unsigned limit = width == 2 ? UINT16_MAX : width == 4 ? UINT32_MAX : UINT8_MAX;
+        unsigned cp = width == 1 || *s == '\\' ? escape(c, &s, token.loc, limit) : utf8(c, &s, token.loc);
         if (width == 1 && universal && cp > 0x7f) {
-            unsigned n = cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
-            bytes[length++] = (unsigned char)(((0xff << (8 - n)) & 0xff) | (cp >> (6 * (n - 1))));
-            for (unsigned i = n - 1; i; i--)
-                bytes[length++] = (unsigned char)(0x80 | ((cp >> (6 * (i - 1))) & 0x3f));
+            unsigned char encoded[4];
+            unsigned count = encode_utf8(cp, encoded);
+            for (unsigned i = 0; i < count; i++)
+                bytes[length++] = encoded[i];
             continue;
         }
         if (width == 2 && cp > UINT16_MAX) {
@@ -1140,7 +1505,7 @@ Node *strings(Context *c, Tokens tokens)
     unsigned char *bytes = alloc(c, capacity * width);
     size_t length = 0;
     for (size_t i = 0; i < tokens.len; i++)
-        length += decode_string(c, tokens.data[i], width, bytes + length);
+        length += decode_string_literal(c, tokens.data[i], width, bytes + length);
     length += width;
     Type *element = type_int(c, width == 1 ? 1 : width == 2 ? 2 : 3, uns);
     element->plain_char = width == 1;
@@ -1152,11 +1517,14 @@ static Symbol *predefined_function_name(Context *c, const char *name, Loc loc)
     if (!c->function || !equal(name, "__func__"))
         return NULL;
     Symbol *s = c->function->function_name;
-    if (!s) {
+    if (s && !s->type) {
         Token token = {.kind = STRING, .text = format(c, "\"%s\"", c->function->name), .loc = loc};
-        s = strings(c, (Tokens){.data = &token, .len = 1})->symbol;
-        s->type = qualified(c, s->type, S_CONST);
-        c->function->function_name = s;
+        Symbol *literal = strings(c, (Tokens){.data = &token, .len = 1})->symbol;
+        s->type = qualified(c, literal->type, S_CONST);
+        s->assembly = literal->assembly;
+        s->bytes = literal->bytes;
+        s->byte_count = literal->byte_count;
+        s->internal = s->defined = s->read_only = true;
     }
     return s;
 }
@@ -1164,16 +1532,19 @@ static Symbol *predefined_function_name(Context *c, const char *name, Loc loc)
 Node *reference(Context *c, const char *name, Loc loc)
 {
     Symbol *s = find(c, name);
-    if (!s)
+    if (!s || (c->function && s == c->function->function_name))
         s = predefined_function_name(c, name, loc);
     if (!s || s->is_typedef) {
         error(c, loc, "use of undeclared identifier '%s'", name);
         return integer(c, loc, 0, type_int(c, 3, false));
     }
-    if (s->enum_constant) {
-        Node *n = integer(c, loc, s->enum_value.lo, s->type);
-        n->integer_high = s->enum_value.hi;
-        return n;
+    if (s->enum_constant)
+        return integer(c, loc, (uint64_t)(int64_t)s->enum_value, s->type);
+    if (c->function && c->function->inline_definition && s->internal && !s->owner &&
+        s != c->function->function_name &&
+        !c->function->inline_reference_name) {
+        c->function->inline_reference_name = name;
+        c->function->inline_reference_loc = loc;
     }
     Node *n = node(c, N_SYMBOL, loc, NULL, NULL);
     n->symbol = s;
@@ -1181,10 +1552,12 @@ Node *reference(Context *c, const char *name, Loc loc)
     return n;
 }
 
-static bool lvalue(Node *n)
+bool expression_lvalue(Node *n)
 {
+    if (n->type->kind == TY_VOID)
+        return false;
     if (n->kind == N_MEMBER)
-        return lvalue(n->left);
+        return expression_lvalue(n->left);
     return n->kind == N_SYMBOL || n->kind == N_DEREF || n->kind == N_COMPOUND;
 }
 
@@ -1253,8 +1626,14 @@ Node *labeled_statement(Context *c, const char *name, Node *statement, bool defi
 
 Node *decay(Context *c, Node *n)
 {
-    if (n->type->kind == TY_ARRAY)
+    if (n->type->kind == TY_ARRAY) {
+        Node *object = n;
+        while (object->kind == N_MEMBER)
+            object = object->left;
+        if (object->kind == N_SYMBOL && object->symbol->register_storage)
+            error(c, n->loc, "cannot compute address of register variable");
         return address(c, n, n->type->base, n->loc);
+    }
     if (n->type->kind == TY_FUNC)
         return address(c, n, n->type, n->loc);
     return n;
@@ -1291,6 +1670,8 @@ static Node *with_type_evaluations(Context *c, Nodes evaluations, Node *expr, Lo
     return expr;
 }
 
+static bool null_pointer_constant(Context *, Node *);
+
 Node *cast_expression(Context *c, Node *n, Type *to, Loc loc)
 {
     n = decay(c, n);
@@ -1298,30 +1679,44 @@ Node *cast_expression(Context *c, Node *n, Type *to, Loc loc)
         error(c, loc, "cast requires scalar types");
         return n;
     }
+    bool from_function_pointer = n->type->kind == TY_PTR && n->type->base->kind == TY_FUNC;
+    bool to_function_pointer = to->kind == TY_PTR && to->base->kind == TY_FUNC;
+    bool from_object_pointer = n->type->kind == TY_PTR && !from_function_pointer;
+    bool to_object_pointer = to->kind == TY_PTR && !to_function_pointer;
+    if ((from_function_pointer && to_object_pointer) ||
+        (from_object_pointer && to_function_pointer)) {
+        if (!null_pointer_constant(c, n)) {
+            if (c->pedantic_errors)
+                error(c, loc, "conversion between function and object pointers is not permitted");
+            else if (c->pedantic)
+                warning(c, loc, "conversion between function and object pointers is not permitted");
+        }
+    }
     to = qualified(c, to, 0);
     Nodes evaluations = {0};
     if (c->function || c->scope->parameters)
         to = save_array_sizes(c, to, &evaluations, loc);
     Node *value = convert(c, n, to, loc);
-    if (value == n && (lvalue(n) || (n->type != to && variably_modified(to)))) {
+    if (value == n && (expression_lvalue(n) || (n->type != to && variably_modified(to)))) {
         value = node(c, N_CAST, loc, n, NULL);
         value->type = to;
     }
     return with_type_evaluations(c, evaluations, value, loc);
 }
 
-static Node *promote(Context *c, Node *n)
+Node *integer_promote(Context *c, Node *n)
 {
     return integer_type(n->type) && (n->type->rank < 3 ||
-                                     (n->width && n->width < c->target->int_size * 8)) ?
+                                     (n->width && n->type->rank == 3 &&
+                                      n->width < c->target->int_size * 8)) ?
         convert(c, n, type_int(c, 3, false), n->loc) : n;
 }
 
 Node *comma_expression(Context *c, Node *left, Node *right, Loc loc)
 {
-    Node *value = right;
+    Node *value = decay(c, right);
     Node *result = node(c, N_SEQUENCE, loc, left, value);
-    result->type = value->type;
+    result->type = unqualified_type(c, value->type);
     return result;
 }
 
@@ -1344,7 +1739,7 @@ static Type *common_type(Context *c, Type *a, Type *b)
     return type_int(c, a->rank, uns);
 }
 
-static bool integer_constant_operands(Node *n)
+static bool integer_constant_parts(Context *c, Node *n, bool evaluated)
 {
     if (!integer_type(n->type))
         return false;
@@ -1352,17 +1747,41 @@ static bool integer_constant_operands(Node *n)
     case N_INT:
         return true;
     case N_CAST:
-        return n->left->kind == N_FLOAT || integer_constant_operands(n->left);
+        return n->left->kind == N_FLOAT || integer_constant_parts(c, n->left, evaluated);
     case N_UNARY:
-        return integer_constant_operands(n->left);
-    case N_BINARY:
-        return integer_constant_operands(n->left) && integer_constant_operands(n->right);
-    case N_COND:
-        return integer_constant_operands(n->left) && integer_constant_operands(n->right) &&
-               integer_constant_operands(n->third);
+        return integer_constant_parts(c, n->left, evaluated);
+    case N_BINARY: {
+        if (!integer_constant_parts(c, n->left, evaluated))
+            return false;
+        bool right_evaluated = evaluated;
+        if (evaluated && (n->op == AND || n->op == OR)) {
+            bool left;
+            if (!constant_truth(c, n->left, &left))
+                return false;
+            right_evaluated = left != (n->op == OR);
+        }
+        return integer_constant_parts(c, n->right, right_evaluated);
+    }
+    case N_COND: {
+        if (!integer_constant_parts(c, n->left, evaluated))
+            return false;
+        bool test = false;
+        if (evaluated && !constant_truth(c, n->left, &test))
+            return false;
+        return integer_constant_parts(c, n->right, evaluated && test) &&
+               integer_constant_parts(c, n->third, evaluated && !test);
+    }
+    case N_SEQUENCE:
+        return !evaluated && integer_constant_parts(c, n->left, false) &&
+               integer_constant_parts(c, n->right, false);
     default:
         return false;
     }
+}
+
+bool integer_constant_operands(Context *c, Node *n)
+{
+    return integer_constant_parts(c, n, true);
 }
 
 static bool constant_pointer(Context *, Node *, uint64_t *);
@@ -1373,7 +1792,7 @@ static bool null_pointer_constant(Context *c, Node *n)
         n->type->base->kind == TY_VOID && !n->type->base->qualifiers)
         n = n->left;
     uint64_t value;
-    return integer_constant_operands(n) && constant_int(c, n, &value) && value == 0;
+    return integer_constant_operands(c, n) && constant_int(c, n, &value) && value == 0;
 }
 
 static bool void_object_pair(Type *a, Type *b)
@@ -1402,9 +1821,9 @@ static bool compatible_pointer_targets(Type *a, Type *b)
 
 static void diagnose_array_qualification(Context *c, Type *a, Type *b, Loc loc)
 {
-    if (a->kind == TY_ARRAY && b->kind == TY_ARRAY && c->dialect.standard < C23 &&
+    if (a->kind == TY_ARRAY && b->kind == TY_ARRAY &&
         pointed_to_qualifiers(a) != pointed_to_qualifiers(b))
-        extension(c, loc, "pointer conversion between arrays with different qualifiers");
+        error(c, loc, "pointer conversion between arrays with different qualifiers");
 }
 
 static Node *implicitly(Context *c, Node *n, Type *to, Loc loc)
@@ -1413,11 +1832,16 @@ static Node *implicitly(Context *c, Node *n, Type *to, Loc loc)
     if (to->kind == TY_PTR && !null_pointer_constant(c, n)) {
         if (n->type->kind == TY_PTR) {
             Type *dest = to->base, *source = n->type->base;
-            if (!compatible_pointer_targets(dest, source) && !void_object_pair(dest, source))
+            bool void_pair = void_object_pair(dest, source);
+            if (!compatible_pointer_targets(dest, source) && !void_pair)
                 error(c, loc, "incompatible pointer conversion");
             else {
                 diagnose_array_qualification(c, dest, source, loc);
-                if ((pointed_to_qualifiers(source) & ~pointed_to_qualifiers(dest) & ~(unsigned)S_ATOMIC))
+                unsigned source_qualifiers = void_pair ? source->qualifiers :
+                                             pointed_to_qualifiers(source);
+                unsigned dest_qualifiers = void_pair ? dest->qualifiers :
+                                           pointed_to_qualifiers(dest);
+                if (source_qualifiers & ~dest_qualifiers)
                     error(c, loc, "pointer conversion discards qualifiers");
             }
         } else {
@@ -1456,9 +1880,9 @@ static Type *common_pointer(Context *c, Node *a, Node *b, bool allow_null_void, 
         error(c, loc, "incompatible pointer operands");
         return NULL;
     }
-    unsigned qualifiers = pointed_to_qualifiers(x) | pointed_to_qualifiers(y);
-    if (base->kind == TY_VOID)
-        qualifiers &= ~(unsigned)S_ATOMIC;
+    bool void_pair = void_object_pair(x, y);
+    unsigned qualifiers = void_pair ? x->qualifiers | y->qualifiers :
+                          pointed_to_qualifiers(x) | pointed_to_qualifiers(y);
     Type *result = pointer(c, qualified(c, base, qualifiers));
     return result;
 }
@@ -1473,7 +1897,7 @@ Node *unary(Context *c, int op, Node *n, Loc loc)
             error(c, loc, "cannot take address of bit-field");
         else if (object->kind == N_SYMBOL && object->symbol->register_storage)
             error(c, loc, "cannot take address of register variable");
-        else if (!lvalue(n))
+        else if (!expression_lvalue(n) && n->kind != N_DEREF)
             error(c, loc, "operand of '&' is not an lvalue or function");
         return address(c, n, n->type, loc);
     }
@@ -1488,15 +1912,18 @@ Node *unary(Context *c, int op, Node *n, Loc loc)
         }
         return result;
     }
-    n = promote(c, n);
+    n = integer_promote(c, n);
     if (!scalar(n->type) || (op == '~' && !integer_type(n->type)) ||
         (op != '!' && n->type->kind == TY_PTR))
         error(c, loc, "invalid unary operand");
-    if (op == '+')
-        return n;
+    if (op == '+') {
+        Node *result = node(c, N_CAST, loc, n, NULL);
+        result->type = unqualified_type(c, n->type);
+        return result;
+    }
     Node *result = node(c, N_UNARY, loc, n, NULL);
     result->op = op;
-    result->type = op == '!' ? type_int(c, 3, false) : result->left->type;
+    result->type = op == '!' ? type_int(c, 3, false) : unqualified_type(c, result->left->type);
     return result;
 }
 
@@ -1511,35 +1938,45 @@ Node *complex_builtin(Context *c, Node *real, Node *imaginary, Loc loc)
     return result;
 }
 
+Node *complex_unit(Context *c, Loc loc)
+{
+    Node *real = node(c, N_FLOAT, loc, NULL, NULL);
+    Node *imaginary = node(c, N_FLOAT, loc, NULL, NULL);
+    real->type = imaginary->type = type_float(c, 4);
+    imaginary->real = 1.0;
+    Node *result = complex_builtin(c, real, imaginary, loc);
+    result->type = qualified(c, result->type, S_CONST);
+    return result;
+}
+
 static Node *fold_float_complex(Context *c, Node *n, bool imaginary)
 {
     Node *ar = constant_component(c, n->left, false);
     Node *ai = constant_component(c, n->left, true);
     Node *br = constant_component(c, n->right, false);
     Node *bi = constant_component(c, n->right, true);
-    if (binary128(c->target, n->type->base)) {
-        Integer128 a[2], b[2], result[2];
-        if (!ar || !ai || !br || !bi || !quad_constant(c, ar, &a[0]) ||
-            !quad_constant(c, ai, &a[1]) || !quad_constant(c, br, &b[0]) ||
-            !quad_constant(c, bi, &b[1]))
-            return NULL;
-        __mcc_quad_complex_binary(result, a, b, n->op == '/');
-        Node *part = node(c, N_FLOAT, n->loc, NULL, NULL);
-        part->type = n->type->base;
+    Integer128 a[2], b[2], result[2];
+    if (!ar || !ai || !br || !bi || !quad_constant(c, ar, &a[0]) ||
+        !quad_constant(c, ai, &a[1]) || !quad_constant(c, br, &b[0]) ||
+        !quad_constant(c, bi, &b[1]))
+        return NULL;
+    __mcc_quad_complex_binary(result, a, b, n->op == '/', !binary128(c->target, n->type->base));
+    Node *part = node(c, N_FLOAT, n->loc, NULL, NULL);
+    part->type = n->type->base;
+    if (binary128(c->target, part->type)) {
         part->integer = result[imaginary].lo;
         part->integer_high = result[imaginary].hi;
         part->flags = FLOAT_BITS_LITERAL;
-        return part;
+    } else {
+        Float128 value;
+        memcpy(&value, &result[imaginary], sizeof value);
+        if (part->type->size == 4)
+            part->real = (float)value;
+        else if (part->type->size == 8)
+            part->real = (double)value;
+        else
+            part->real = (long double)value;
     }
-    ComplexNumber a, b;
-    if (!ar || !ai || !br || !bi || !real_constant(c, ar, &a.real) ||
-        !real_constant(c, ai, &a.imaginary) || !real_constant(c, br, &b.real) ||
-        !real_constant(c, bi, &b.imaginary))
-        return NULL;
-    ComplexNumber result = n->op == '*' ? complex_product(a, b) : complex_quotient(a, b);
-    Node *part = node(c, N_FLOAT, n->loc, NULL, NULL);
-    part->type = n->type->base;
-    part->real = imaginary ? result.imaginary : result.real;
     return part;
 }
 
@@ -1623,23 +2060,12 @@ static Node *size_expression(Context *c, Type *t, Loc loc)
 
 static bool variably_modified(Type *t)
 {
-    while (t->kind == TY_PTR || t->kind == TY_ARRAY) {
+    while (t->kind == TY_PTR || t->kind == TY_ARRAY || t->kind == TY_FUNC) {
         if (t->variable_size)
             return true;
         t = t->base;
     }
     return false;
-}
-
-Type *typeof_expression(Context *c, Node *expr, bool unqualified)
-{
-    Type *t = unqualified ? unqualified_type(c, expr->type) : expr->type;
-    if (!variably_modified(t))
-        return t;
-    Type *result = alloc(c, sizeof *result);
-    *result = *t;
-    result->typeof_operand = expr;
-    return result;
 }
 
 static Node *save_layout_value(Context *c, Nodes *evaluations, const char *name, Node *value, Loc loc)
@@ -1662,15 +2088,12 @@ static Node *save_layout_value(Context *c, Nodes *evaluations, const char *name,
 static Type *save_array_sizes(Context *c, Type *t, Nodes *evaluations, Loc loc)
 {
     Type *base = t->base;
-    if (t->kind == TY_PTR || t->kind == TY_ARRAY)
+    if (t->kind == TY_PTR || t->kind == TY_ARRAY || t->kind == TY_FUNC)
         base = save_array_sizes(c, base, evaluations, loc);
-    if (t->typeof_operand || base != t->base) {
-        if (t->typeof_operand)
-            PUSH(c, *evaluations, decay(c, t->typeof_operand));
+    if (base != t->base) {
         Type *clean = alloc(c, sizeof *clean);
         *clean = *t;
         clean->base = base;
-        clean->typeof_operand = NULL;
         t = clean;
     }
     if (t->kind == TY_ARRAY && t->complete && t->variable_size && !t->runtime_size && !t->array_star) {
@@ -1696,8 +2119,8 @@ Node *binary(Context *c, int op, Node *a, Node *b, Loc loc)
 {
     a = decay(c, a);
     b = decay(c, b);
-    a = promote(c, a);
-    b = promote(c, b);
+    a = integer_promote(c, a);
+    b = integer_promote(c, b);
     Type *i = type_int(c, 3, false), *wide = type_int(c, 4, false);
     bool comparison = op == EQ || op == NE || op == '<' || op == '>' || op == LE || op == GE;
     if ((!scalar(a->type) || !scalar(b->type))) {
@@ -1759,7 +2182,8 @@ Node *binary(Context *c, int op, Node *a, Node *b, Loc loc)
         error(c, loc, "operator requires integer operands");
         return integer(c, loc, 0, i);
     }
-    Type *semantic = op == SHL || op == SHR ? a->type : common_type(c, a->type, b->type);
+    Type *semantic = op == SHL || op == SHR ? unqualified_type(c, a->type) :
+                          unqualified_type(c, common_type(c, a->type, b->type));
     Type *t = semantic;
     Node *result = operation(c, op, convert(c, a, t, loc),
                              convert(c, b, t, loc), comparison ? i : t, loc);
@@ -1777,8 +2201,8 @@ Node *subscript(Context *c, Node *left, Node *right, Loc loc)
 
 Node *assign(Context *c, int op, Node *lhs, Node *rhs, bool postfix, Loc loc)
 {
-    if (!lvalue(lhs) || const_subobject(lhs->type) || lhs->type->kind == TY_ARRAY ||
-        lhs->type->kind == TY_FUNC || lhs->type->kind == TY_VOID)
+    if (!expression_lvalue(lhs) || !lhs->type->complete || const_subobject(lhs->type) ||
+        lhs->type->kind == TY_ARRAY || lhs->type->kind == TY_FUNC || lhs->type->kind == TY_VOID)
         error(c, loc, "assignment requires a modifiable lvalue");
     Node *operand = rhs;
     if (op != '=')
@@ -1805,7 +2229,7 @@ Node *conditional(Context *c, Node *test, Node *yes, Node *no, Loc loc)
         if (!t)
             return integer(c, loc, 0, type_int(c, 3, false));
     } else if (scalar(a->type) && scalar(no->type)) {
-        t = qualified(c, common_type(c, promote(c, a)->type, promote(c, no)->type), 0);
+        t = qualified(c, common_type(c, integer_promote(c, a)->type, integer_promote(c, no)->type), 0);
     } else if (same_type(a->type, no->type)) {
         t = qualified(c, composite_type(c, a->type, no->type, true), 0);
     } else {
@@ -1826,7 +2250,7 @@ static Node *va_object(Context *c, Node *n)
         if ((n->type->kind == TY_ARRAY || n->type->kind == TY_PTR) &&
             same_type(n->type->base, list_type->base))
             return unary(c, '*', decay(c, n), n->loc);
-    } else if (lvalue(n) && same_type(n->type, list_type)) {
+    } else if (expression_lvalue(n) && same_type(n->type, list_type)) {
         return n;
     }
     return NULL;
@@ -1837,7 +2261,7 @@ static void atomic_pointer_argument(Context *c, Nodes args, size_t index, Type *
 {
     Node *arg = args.data[index] = decay(c, args.data[index]);
     if (arg->type->kind != TY_PTR || !same_type(arg->type->base, value) ||
-        (writable && (arg->type->base->qualifiers & S_CONST)))
+        (writable && (arg->type->base->qualifiers & (S_CONST | S_VOLATILE | S_ATOMIC))))
         error(c, loc, "incompatible pointer argument in atomic operation");
 }
 
@@ -1894,7 +2318,9 @@ static Node *atomic_builtin(Context *c, const AtomicBuiltin *builtin, Nodes args
         return result;
     }
     bool rmw = operation >= AT_ADD && operation <= AT_XOR;
-    if (rmw && !integer_type(value) && value->kind != TY_PTR)
+    if (rmw && value->kind == TY_BOOL)
+        error(c, loc, "atomic fetch-and-modify operation is not applicable to atomic_bool");
+    else if (rmw && !integer_type(value) && value->kind != TY_PTR)
         error(c, loc, "%s requires an integer or pointer object", builtin->name);
     if (operation == AT_COMPARE) {
         atomic_pointer_argument(c, args, 1, value, true, loc);
@@ -1912,12 +2338,18 @@ static Node *atomic_builtin(Context *c, const AtomicBuiltin *builtin, Nodes args
     atomic_order(c, &args.data[args.len - 1], operation, false, &order, loc);
     if (operation == AT_STORE || operation == AT_EXCHANGE || rmw) {
         if (rmw && value->kind == TY_PTR) {
-            Type *wide = type_int(c, 4, false);
-            Node *amount = implicitly(c, args.data[1], wide, loc);
+            Type *difference = type_int(c, 4, false);
+            Type *wide = type_int(c, 4, true);
+            /* C11 permits an undefined address here without making the
+               operation undefined; scale in unsigned arithmetic. */
+            Node *amount = convert(c, implicitly(c, args.data[1], difference, loc), wide, loc);
             if ((operation != AT_ADD && operation != AT_SUB) || !object_type(value->base) ||
                 !value->base->complete)
                 error(c, loc, "invalid C11 atomic pointer arithmetic");
-            args.data[1] = binary(c, '*', amount, integer(c, loc, value->base->size, wide), loc);
+            Node *stride = value->base->variable_size ?
+                convert(c, size_expression(c, value->base, loc), wide, loc) :
+                integer(c, loc, value->base->size, wide);
+            args.data[1] = binary(c, '*', amount, stride, loc);
         } else {
             args.data[1] = implicitly(c, args.data[1], value, loc);
         }
@@ -1962,17 +2394,28 @@ Node *call(Context *c, Node *callee, Nodes args, Loc loc)
         error(c, loc, "called expression is not a function");
         return integer(c, loc, 0, type_int(c, 3, false));
     }
+    if (fn->base->kind != TY_VOID &&
+        (!object_type(fn->base) || fn->base->kind == TY_ARRAY || !fn->base->complete))
+        error(c, loc, "function call requires a complete object return type");
     if (fn->prototype && (args.len < fn->members.len || (!fn->variadic && args.len != fn->members.len)))
         error(c, loc, "incorrect number of function arguments");
     for (size_t i = 0; i < args.len; i++) {
         Node *arg = decay(c, args.data[i]);
-        if (i < fn->members.len) {
+        if (arg->type->kind == TY_VOID) {
+            error(c, arg->loc, "function argument cannot have void type");
+            continue;
+        }
+        if (!arg->type->complete) {
+            error(c, arg->loc, "function argument requires a complete object type");
+            continue;
+        }
+        if (fn->prototype && i < fn->members.len) {
             Type *parameter = fn->members.data[i].type;
             arg = implicitly(c, arg, parameter, loc);
         } else if (default_float_promotion(arg->type))
             arg = convert(c, arg, type(c, TY_FLOAT, 8, 8), loc);
         else
-            arg = promote(c, arg);
+            arg = integer_promote(c, arg);
         args.data[i] = arg;
     }
     if (c->function) {
@@ -1991,12 +2434,18 @@ Node *va_argument(Context *c, Node *list, Type *t, Loc loc)
     Node *object = va_object(c, list);
     if (!object)
         error(c, loc, "va_arg requires a va_list object");
-    if ((!scalar(t) && !(t->complete && (t->kind == TY_STRUCT || t->kind == TY_UNION))) ||
-        promoted_parameter(t))
-        error(c, loc, "va_arg requires a supported type after default argument promotions");
+    if (!scalar(t) && !(t->complete && (t->kind == TY_STRUCT || t->kind == TY_UNION)))
+        error(c, loc, "va_arg requires a supported object type");
+    Nodes evaluations = {0};
+    if (c->function || c->scope->parameters)
+        t = save_array_sizes(c, t, &evaluations, loc);
     Node *result = node(c, N_VA_ARG, loc, object ? object : list, NULL);
     result->type = t;
-    return result;
+    Node *evaluated = with_type_evaluations(c, evaluations, result, loc);
+    /* These comma nodes implement type-name evaluation internally; the
+       va_arg expression retains its specified type. */
+    evaluated->type = t;
+    return evaluated;
 }
 
 static bool find_member(Context *c, Type *t, const char *name, Member *match, const Member **declaration)
@@ -2013,6 +2462,8 @@ static bool find_member(Context *c, Type *t, const char *name, Member *match, co
         }
         if (!m.name && !m.bit_field && find_member(c, m.type, name, match, declaration)) {
             match->offset += m.offset;
+            unsigned qualifiers = m.type->qualifiers & (S_CONST | S_VOLATILE);
+            match->type = qualified(c, match->type, match->type->qualifiers | qualifiers);
             return true;
         }
     }
@@ -2034,6 +2485,12 @@ Node *member_offset(Context *c, Type *t, Node *path, Loc loc)
         } else {
             if (t->kind != TY_ARRAY || !integer_type(path->left->type)) {
                 error(c, path->loc, "offsetof requires an integer array subscript");
+                break;
+            }
+            uint64_t subscript = 0;
+            if (!integer_constant_operands(c, path->left) ||
+                !constant_int(c, path->left, &subscript)) {
+                error(c, path->loc, "offsetof array subscript must be an integer constant expression");
                 break;
             }
             Node *index = convert(c, path->left, offset->type, loc);
@@ -2093,20 +2550,12 @@ Node *measure_type(Context *c, Type *t, Loc loc)
 unsigned alignment_value(Context *c, Node *n, Loc loc)
 {
     uint64_t value = 0;
-    if (!integer_type(n->type) || !constant_int(c, n, &value) ||
+    if (!integer_constant_operands(c, n) || !constant_int(c, n, &value) ||
         value > 65536 || (value & (value - 1))) {
         error(c, loc, "alignment must be zero or a supported power of two");
         return 0;
     }
     return (unsigned)value;
-}
-
-static bool constant_complex(Context *c, Node *expression, long double *real, long double *imaginary)
-{
-    Node *a = constant_component(c, expression, false);
-    Node *b = constant_component(c, expression, true);
-    return a && b && real_constant(c, a, real) &&
-           real_constant(c, b, imaginary);
 }
 
 static uint64_t normalize(Type *t, uint64_t n)
@@ -2119,6 +2568,40 @@ static uint64_t normalize(Type *t, uint64_t n)
     uint64_t sign = UINT64_C(1) << (bits - 1);
     n &= (sign << 1) - 1;
     return t->uns ? n : (n ^ sign) - sign;
+}
+
+static bool signed_constant_arithmetic(Type *type, int op, uint64_t a, uint64_t b, uint64_t *result)
+{
+    uint64_t raw;
+    if (op == '+') {
+        raw = a + b;
+        if (((a ^ raw) & (b ^ raw)) >> 63)
+            return false;
+    } else if (op == '-') {
+        raw = a - b;
+        if (((a ^ b) & (a ^ raw)) >> 63)
+            return false;
+    } else {
+        bool na = (int64_t)a < 0, nb = (int64_t)b < 0;
+        uint64_t ua = na ? 0 - a : a, ub = nb ? 0 - b : b;
+        if (ub && ua > UINT64_MAX / ub)
+            return false;
+        uint64_t magnitude = ua * ub;
+        if (na != nb) {
+            if (magnitude > (UINT64_C(1) << 63))
+                return false;
+            raw = 0 - magnitude;
+        } else {
+            if (magnitude > INT64_MAX)
+                return false;
+            raw = magnitude;
+        }
+    }
+    uint64_t narrowed = normalize(type, raw);
+    if (narrowed != raw)
+        return false;
+    *result = narrowed;
+    return true;
 }
 
 static bool constant_object_offset(Context *c, Node *n, uint64_t *value)
@@ -2148,45 +2631,6 @@ static bool constant_pointer(Context *c, Node *n, uint64_t *value)
     return false;
 }
 
-bool wide_operation(int op, WideOperation *operation)
-{
-    switch (op) {
-    case '+': *operation = WIDE_ADD; break;
-    case '-': *operation = WIDE_SUB; break;
-    case '*': *operation = WIDE_MUL; break;
-    case '/': *operation = WIDE_DIV; break;
-    case '%': *operation = WIDE_REM; break;
-    case '&': *operation = WIDE_AND; break;
-    case '|': *operation = WIDE_OR; break;
-    case '^': *operation = WIDE_XOR; break;
-    case SHL: *operation = WIDE_SHL; break;
-    case SHR: *operation = WIDE_SHR; break;
-    case '<': *operation = WIDE_LT; break;
-    case LE: *operation = WIDE_LE; break;
-    case '>': *operation = WIDE_GT; break;
-    case GE: *operation = WIDE_GE; break;
-    case EQ: *operation = WIDE_EQ; break;
-    case NE: *operation = WIDE_NE; break;
-    default: return false;
-    }
-    return true;
-}
-
-static bool constant_wide_binary(Context *c, Node *n, Integer128 *result)
-{
-    Integer128 a, b;
-    WideOperation op;
-    if (!wide_operation(n->op, &op) || !constant_integer(c, n->left, &a) ||
-        !constant_integer(c, n->right, &b))
-        return false;
-    if ((op == WIDE_DIV || op == WIDE_REM) && !wide_nonzero(b))
-        return false;
-    if ((op == WIDE_SHL || op == WIDE_SHR) && (b.hi || b.lo >= 128))
-        return false;
-    *result = wide_binary(a, b, op, n->left->type->uns);
-    return true;
-}
-
 static bool quad_integer_constant(Context *c, Node *n, Integer128 *result)
 {
     Integer128 bits;
@@ -2199,68 +2643,10 @@ static bool quad_integer_constant(Context *c, Node *n, Integer128 *result)
     }
     if (!wide_integer_bits(bits, 16, n->type->uns, result))
         return false;
-    if (integer128(n->type))
-        return true;
     bool negative = !n->type->uns && (result->hi >> 63);
     unsigned width = n->type->size * CHAR_BIT;
     Integer128 magnitude = negative ? wide_negate(*result) : *result;
     return wide_compare(magnitude, wide_limit(width, !n->type->uns, negative), true) <= 0;
-}
-
-bool constant_integer(Context *c, Node *n, Integer128 *result)
-{
-    if (!n || !integer_type(n->type))
-        return false;
-    if (!integer128(n->type)) {
-        uint64_t low;
-        if (!constant_int(c, n, &low))
-            return false;
-        *result = (Integer128){low, !n->type->uns && (low >> 63) ? UINT64_MAX : 0};
-        return true;
-    }
-    switch (n->kind) {
-    case N_INT:
-        *result = (Integer128){n->integer, n->integer_high};
-        return true;
-    case N_CAST:
-        if (n->left->type->kind == TY_PTR) {
-            result->hi = 0;
-            return constant_pointer(c, n->left, &result->lo);
-        }
-        if (n->left->type->kind == TY_FLOAT) {
-            if (binary128(c->target, n->left->type))
-                return quad_integer_constant(c, n, result);
-            long double value;
-            Type *source = n->left->type;
-            unsigned format = floating_format(c->target, source);
-            if (!real_constant(c, n->left, &value))
-                return false;
-            uint64_t words[2] = {0};
-            if (source->size == 16) {
-                if (!extended_float_bits(c, value, words, n->loc))
-                    return false;
-            } else {
-                words[0] = float_bits(value, format);
-            }
-            return wide_integer_bits((Integer128){words[0], words[1]},
-                                     format, n->type->uns, result);
-        }
-        return constant_integer(c, n->left, result);
-    case N_COND: {
-        bool test;
-        return constant_truth(c, n->left, &test) &&
-               constant_integer(c, test ? n->right : n->third, result);
-    }
-    case N_UNARY:
-        if (!constant_integer(c, n->left, result))
-            return false;
-        *result = n->op == '-' ? wide_negate(*result) : (Integer128){~result->lo, ~result->hi};
-        return true;
-    case N_BINARY:
-        return constant_wide_binary(c, n, result);
-    default:
-        return false;
-    }
 }
 
 bool constant_truth(Context *c, Node *n, bool *truth)
@@ -2282,16 +2668,19 @@ bool constant_truth(Context *c, Node *n, bool *truth)
         return true;
     }
     if (n->type->kind == TY_COMPLEX) {
-        long double a, b;
-        if (!constant_complex(c, n, &a, &b))
+        Node *real = constant_component(c, n, false);
+        Node *imaginary = constant_component(c, n, true);
+        bool real_truth, imaginary_truth;
+        if (!real || !imaginary || !constant_truth(c, real, &real_truth) ||
+            !constant_truth(c, imaginary, &imaginary_truth))
             return false;
-        *truth = a != 0 || b != 0;
+        *truth = real_truth || imaginary_truth;
         return true;
     }
-    Integer128 value;
-    if (!constant_integer(c, n, &value))
+    uint64_t value;
+    if (!constant_int(c, n, &value))
         return false;
-    *truth = wide_nonzero(value);
+    *truth = value != 0;
     return true;
 }
 
@@ -2299,14 +2688,6 @@ bool constant_int(Context *c, Node *n, uint64_t *value)
 {
     if (!n || !integer_type(n->type))
         return false;
-    if (integer128(n->type)) {
-        Integer128 v;
-        if (!constant_integer(c, n, &v) ||
-            v.hi != (!n->type->uns && (v.lo >> 63) ? UINT64_MAX : 0))
-            return false;
-        *value = v.lo;
-        return true;
-    }
     uint64_t a = 0, b = 0, result;
     switch (n->kind) {
     case N_INT: result = n->integer; break;
@@ -2327,14 +2708,15 @@ bool constant_int(Context *c, Node *n, uint64_t *value)
                 Node *part = constant_component(c, n->left, false);
                 return part && constant_int(c, convert(c, part, n->type, n->loc), value);
             }
-        } else if (integer128(n->left->type)) {
-            Integer128 wide;
-            if (!constant_integer(c, n->left, &wide))
-                return false;
-            result = n->type->kind == TY_BOOL ? wide_nonzero(wide) : wide.lo;
         } else if (n->left->type->kind == TY_PTR) {
-            if (!constant_pointer(c, n->left, &result))
-                return false;
+            if (!constant_pointer(c, n->left, &result)) {
+                Symbol *symbol = NULL;
+                uint64_t addend = 0;
+                if (n->type->kind != TY_BOOL ||
+                    !address_constant(c, n->left, &symbol, &addend))
+                    return false;
+                result = symbol != NULL || addend != 0;
+            }
         } else if (binary128(c->target, n->left->type)) {
             Integer128 quad_integer;
             if (!quad_integer_constant(c, n, &quad_integer))
@@ -2376,6 +2758,9 @@ bool constant_int(Context *c, Node *n, uint64_t *value)
         }
         if (!constant_int(c, n->left, &a))
             return false;
+        if (n->op == '-' && !n->type->uns &&
+            a == normalize(n->type, UINT64_C(1) << (n->type->size * CHAR_BIT - 1)))
+            return false;
         result = n->op == '-' ? 0 - a : ~a;
         break;
     case N_BINARY: {
@@ -2388,11 +2773,22 @@ bool constant_int(Context *c, Node *n, uint64_t *value)
             result = test;
             break;
         }
-        if (integer128(n->left->type)) {
-            Integer128 wide;
-            if (!constant_wide_binary(c, n, &wide))
+        if (n->operand_type && n->operand_type->kind == TY_COMPLEX &&
+            (n->op == EQ || n->op == NE)) {
+            Node *ar = constant_component(c, n->left, false);
+            Node *ai = constant_component(c, n->left, true);
+            Node *br = constant_component(c, n->right, false);
+            Node *bi = constant_component(c, n->right, true);
+            if (!ar || !ai || !br || !bi)
                 return false;
-            result = wide.lo;
+            Node *real = operation(c, EQ, ar, br, n->type, n->loc);
+            Node *imaginary = operation(c, EQ, ai, bi, n->type, n->loc);
+            uint64_t real_equal, imaginary_equal;
+            if (!constant_int(c, real, &real_equal) ||
+                !constant_int(c, imaginary, &imaginary_equal))
+                return false;
+            bool equal = real_equal && imaginary_equal;
+            result = n->op == EQ ? equal : !equal;
             break;
         }
         if (binary128(c->target, n->left->type)) {
@@ -2413,6 +2809,21 @@ bool constant_int(Context *c, Node *n, uint64_t *value)
             }
             break;
         }
+        if (n->left->type->kind == TY_FLOAT) {
+            long double left, right;
+            if (!real_constant(c, n->left, &left) || !real_constant(c, n->right, &right))
+                return false;
+            switch (n->op) {
+            case EQ: result = left == right; break;
+            case NE: result = left != right; break;
+            case '<': result = left < right; break;
+            case LE: result = left <= right; break;
+            case '>': result = left > right; break;
+            case GE: result = left >= right; break;
+            default: return false;
+            }
+            break;
+        }
         if (!constant_int(c, n->left, &a))
             return false;
         if (!constant_int(c, n->right, &b))
@@ -2420,8 +2831,13 @@ bool constant_int(Context *c, Node *n, uint64_t *value)
         bool uns = n->left->type->uns;
         int64_t sa = (int64_t)a, sb = (int64_t)b;
         switch (n->op) {
-        case '+': result = a+b; break; case '-': result = a-b; break;
-        case '*': result = a*b; break; case '&': result = a&b; break;
+        case '+': case '-': case '*':
+            if (uns)
+                result = n->op == '+' ? a + b : n->op == '-' ? a - b : a * b;
+            else if (!signed_constant_arithmetic(n->type, n->op, a, b, &result))
+                return false;
+            break;
+        case '&': result = a&b; break;
         case '|': result = a|b; break; case '^': result = a^b; break;
         case EQ: result = a==b; break; case NE: result = a!=b; break;
         case '<': result = uns ? a<b : sa<sb; break;
@@ -2429,16 +2845,25 @@ bool constant_int(Context *c, Node *n, uint64_t *value)
         case LE: result = uns ? a<=b : sa<=sb; break;
         case GE: result = uns ? a>=b : sa>=sb; break;
         case SHL: case SHR:
-            if (b >= n->left->type->size * 8)
+            if (b >= n->left->type->size * CHAR_BIT)
                 return false;
+            if (n->op == SHL && !uns) {
+                unsigned bits = n->left->type->size * CHAR_BIT;
+                uint64_t maximum = (UINT64_C(1) << (bits - 1)) - 1;
+                if (sa < 0 || a > (maximum >> b))
+                    return false;
+            }
             result = n->op == SHL ? a << b : uns ? a >> b : (uint64_t)(sa >> b);
             break;
-        case '/': case '%':
-            if (!b || (!uns && sa == INT64_MIN && sb == -1))
+        case '/': case '%': {
+            unsigned bits = n->left->type->size * CHAR_BIT;
+            int64_t minimum = (int64_t)normalize(n->left->type, UINT64_C(1) << (bits - 1));
+            if (!b || (!uns && sa == minimum && sb == -1))
                 return false;
             result = n->op == '/' ? (uns ? a/b : (uint64_t)(sa/sb))
                                    : (uns ? a%b : (uint64_t)(sa%sb));
             break;
+        }
         default: return false;
         }
         break;
@@ -2449,64 +2874,60 @@ bool constant_int(Context *c, Node *n, uint64_t *value)
     return true;
 }
 
-static Type *implicit_enumerator_type(Context *c, Type *prior, bool negative, Integer128 magnitude)
-{
-    bool uns = prior && prior->uns;
-    unsigned first_rank = prior ? prior->rank : 3;
-    for (unsigned rank = first_rank; rank <= 6; rank++) {
-        Type *candidate = type_int(c, rank, uns);
-        if (wide_compare(magnitude, wide_limit(candidate->size * CHAR_BIT, !uns, negative), true) <= 0)
-            return candidate;
-    }
-    return type_int(c, 6, !negative);
-}
-
 void define_enumerator(Context *c, const char *name, Node *expr, Loc loc)
 {
     EnumDefinition *enumeration = c->enumeration;
-    Type *t = enumeration->type;
-    Integer128 value = enumeration->next;
-    bool negative = enumeration->next_negative;
+    int64_t value = enumeration->next;
     if (expr) {
-        if (!constant_integer(c, expr, &value))
+        uint64_t raw = 0;
+        if (!integer_constant_operands(c, expr) || !constant_int(c, expr, &raw))
             error(c, loc, "enumerator requires an integer constant expression");
-        negative = !expr->type->uns && (value.hi >> 63);
-    } else if (enumeration->next_overflow) {
-        error(c, loc, "enumerator value exceeds the largest supported integer");
-    }
-    Type *constant_type = t;
-    Integer128 magnitude = negative ? wide_negate(value) : value;
-    if (t->fixed_enum) {
-        unsigned width = t->kind == TY_BOOL ? 1u : t->size * CHAR_BIT;
-        if (wide_compare(magnitude, wide_limit(width, !t->uns, negative), true) > 0)
-            error(c, loc, "enumerator value is outside the range of the enum underlying type");
-    } else {
-        Integer128 *maximum = negative ? &enumeration->negative_magnitude : &enumeration->largest;
-        if (wide_compare(magnitude, *maximum, true) > 0)
-            *maximum = magnitude;
-        bool wide = magnitude.hi || magnitude.lo > (uint64_t)INT32_MAX + negative;
-        if (wide && c->dialect.standard < C23)
-            extension(c, loc, "enumerator outside int range");
-        enumeration->has_wide_value |= wide;
-        if (!wide)
-            constant_type = type_int(c, 3, false);
-        else if (expr && expr->type->rank >= 3)
-            constant_type = unqualified_type(c, expr->type);
+        else if (expr->type->uns ? raw > (uint64_t)INT_MAX :
+                 (int64_t)raw < INT_MIN || (int64_t)raw > INT_MAX)
+            error(c, loc, "enumerator value is not representable as an int");
         else
-            constant_type = implicit_enumerator_type(c, enumeration->last_constant_type, negative,
-                                                     magnitude);
+            value = (int64_t)raw;
+    } else if (value > INT_MAX || value < INT_MIN) {
+        error(c, loc, "enumerator value is not representable as an int");
+        value = INT_MAX;
     }
+    if (value < 0)
+        enumeration->negative = true;
     if (find_in(c->scope, name))
         error(c, loc, "redeclaration of '%s'", name);
+    Type *constant_type = type_int(c, 3, false);
     Symbol *s = symbol(c, name, constant_type, loc);
     s->enum_constant = true;
-    s->enum_value = value;
+    s->enum_value = (int)value;
     PUSH(c, c->scope->names, s);
-    PUSH(c, enumeration->constants, s);
-    enumeration->last_constant_type = constant_type;
-    enumeration->next = wide_binary(value, (Integer128){1, 0}, WIDE_ADD, true);
-    enumeration->next_negative = negative && wide_nonzero(enumeration->next);
-    enumeration->next_overflow = !negative && !wide_nonzero(enumeration->next);
+    enumeration->next = value + 1;
+}
+
+static Type *old_parameter_type(Context *c, Type *t)
+{
+    if (default_float_promotion(t))
+        return type_float(c, 8);
+    if (integer_type(t) && t->rank < 3)
+        return type_int(c, 3, false);
+    return unqualified_type(c, t);
+}
+
+
+static void check_old_prototype(Context *c, const char *name, Type *definition, Type *prototype, Loc loc)
+{
+    if (prototype->members.len != definition->members.len || prototype->variadic) {
+        error(c, loc, "conflicting declaration of '%s'", name);
+        return;
+    }
+    for (size_t i = 0; i < definition->members.len; i++) {
+        Type *declared = definition->members.data[i].type;
+        Type *parameter = prototype->members.data[i].type;
+        /* Promotions change the arithmetic type, not the atomic distinction
+           between the parameter types used for compatibility. */
+        if (((declared->qualifiers ^ parameter->qualifiers) & S_ATOMIC) ||
+            !compatible(old_parameter_type(c, declared), unqualified_type(c, parameter), false))
+            error(c, loc, "conflicting parameter type for '%s'", name);
+    }
 }
 
 static Symbol *global(Context *c, const char *name, Type *t, unsigned flags,
@@ -2515,30 +2936,68 @@ static Symbol *global(Context *c, const char *name, Type *t, unsigned flags,
     Scope *outer = c->scope;
     while (outer->parent)
         outer = outer->parent;
-    Symbol *s = find_in(outer, name);
+    Symbol *visible = find(c, name);
+    Symbol *prior_in_scope = find_in(c->scope, name);
+    Symbol *visible_at_file_scope = find_in(outer, name);
+    Symbol *s = c->scope == outer ? visible_at_file_scope : NULL;
+    if (!s) {
+        for (size_t i = 0; i < c->globals.len; i++) {
+            Symbol *candidate = c->globals.data[i];
+            if (!candidate->owner && equal(candidate->name, name)) {
+                s = candidate;
+                break;
+            }
+        }
+    }
     if (!s) {
         s = symbol(c, name, t, loc);
         s->alignment = alignment;
         s->internal = flags & S_STATIC;
         s->thread_local_storage = (flags & S_THREAD) != 0;
-        PUSH(c, outer->names, s);
         PUSH(c, c->globals, s);
     } else if (s->is_typedef || s->enum_constant || !compatible(s->type, t, true) ||
                s->thread_local_storage != ((flags & S_THREAD) != 0)) {
         error(c, loc, "conflicting declaration of '%s'", name);
     } else {
+        if (s->old_definition && t->kind == TY_FUNC && t->prototype)
+            check_old_prototype(c, name, s->old_definition, t, loc);
         unsigned prior = symbol_alignment(s);
         unsigned current = alignment ? alignment : t->align;
         bool explicit_alignment = alignment || s->alignment;
-        if (t->complete || s->type->complete)
-            s->type = composite_type(c, t->complete ? t : s->type, t->complete ? s->type : t, false);
+        if (c->scope == outer) {
+            if (visible_at_file_scope && (t->complete || s->type->complete))
+                s->type = composite_type(c, t->complete ? t : s->type, t->complete ? s->type : t, false);
+            else if (!visible_at_file_scope)
+                s->type = t;
+        }
         if (explicit_alignment) {
             unsigned strongest = prior > current ? prior : current;
             s->alignment = strongest == s->type->align ? 0 : strongest;
         }
     }
-    if (c->scope != outer && !find_in(c->scope, name))
-        PUSH(c, c->scope->names, s);
+    if (c->scope == outer && !visible_at_file_scope) {
+        PUSH(c, outer->names, s);
+    } else if (c->scope != outer) {
+        if (prior_in_scope && prior_in_scope != s && prior_in_scope->linkage != s) {
+            error(c, loc, "conflicting declaration of '%s' in the same scope", name);
+            return s;
+        }
+        Type *scope_type = t;
+        if (visible && (visible == s || visible->linkage == s) &&
+            compatible(visible->type, t, true) && (visible->type->complete || t->complete))
+            scope_type = composite_type(c, t->complete ? t : visible->type,
+                                        t->complete ? visible->type : t, false);
+        if (prior_in_scope) {
+            prior_in_scope->type = scope_type;
+            return prior_in_scope;
+        }
+        Symbol *binding = alloc(c, sizeof *binding);
+        *binding = *s;
+        binding->type = scope_type;
+        binding->linkage = s;
+        PUSH(c, c->scope->names, binding);
+        return binding;
+    }
     return s;
 }
 
@@ -2553,6 +3012,8 @@ static Symbol *frame_local(Context *c, Symbol *function, const char *name, Type 
 
 static void declare_inline(Symbol *s, unsigned flags, bool file_scope)
 {
+    if (file_scope && (flags & S_INLINE))
+        s->inline_declared = true;
     if (file_scope && (!(flags & S_INLINE) || (flags & S_EXTERN)))
         s->iso_external = true;
 }
@@ -2563,10 +3024,40 @@ static void declare_noreturn(Symbol *s, bool noreturn)
         s->noreturn |= noreturn;
 }
 
+static bool const_object(Type *t)
+{
+    while (t->kind == TY_ARRAY)
+        t = t->base;
+    return (t->qualifiers & S_CONST) != 0;
+}
+
 Node *type_declaration(Context *c, Specs specs, Loc loc)
 {
     if (specs.noreturn_specifier)
         error(c, loc, "_Noreturn is not permitted in an empty declaration");
+    if (specs.flags & S_INLINE)
+        error(c, loc, "inline is not permitted in an empty declaration");
+    bool empty_atomic = specs.atomic_type_specifier && !specs.atomic_declares_tag;
+    bool empty_record = specs.anonymous_record_specifier && !specs.anonymous_record_declares_tag;
+    if ((!specs.type || specs.typedef_name_specifier || specs.enum_reference || empty_atomic || empty_record) &&
+        !specs.alignment_declares_tag)
+        error(c, loc, "declaration must declare an identifier, tag, or enumerator");
+    if (specs.record_tag) {
+        bool found = false;
+        for (size_t i = 0; i < c->scope->tags.len; i++)
+            if (equal(c->scope->tags.data[i].name, specs.record_tag)) {
+                found = true;
+                specs.type = c->scope->tags.data[i].type;
+                break;
+            }
+        if (!found) {
+            Type *t = type(c, specs.record_tag_union ? TY_UNION : TY_STRUCT, 0, 1);
+            t->base = t;
+            t->complete = false;
+            PUSH(c, c->scope->tags, ((Tag){specs.record_tag, t}));
+            specs.type = t;
+        }
+    }
     declaration_type(c, specs, NULL, loc);
     return NULL;
 }
@@ -2577,19 +3068,29 @@ Node *declare(Context *c, Specs specs, Decl *d, Node *init, Loc loc)
     const char *id = name->name;
     Type *t = declaration_type(c, specs, d, loc);
     apply_noreturn(c, t, &specs, false, loc);
+    check_main_specifiers(c, id, t, specs, loc);
     bool is_typedef = specs.flags & S_TYPEDEF;
     bool file_scope = c->scope->parent == NULL;
-    if (file_scope && (specs.flags & S_REGISTER))
-        error(c, loc, "register storage is not permitted at file scope");
+    if (file_scope && (specs.flags & (S_AUTO | S_REGISTER)))
+        error(c, loc, "auto or register storage is not permitted at file scope");
+    if (!file_scope && !is_typedef && t->kind == TY_FUNC &&
+        (specs.flags & (S_AUTO | S_REGISTER | S_STATIC)))
+        error(c, loc, "invalid storage class for function '%s'", id);
     bool local = !file_scope && t->kind != TY_FUNC && !(specs.flags & S_EXTERN);
     bool tls = (specs.flags & S_THREAD) != 0;
+    if (c->function && c->function->inline_definition && local && !is_typedef &&
+        (specs.flags & (S_STATIC | S_THREAD)) && !const_object(t) &&
+        !c->function->inline_static_name) {
+        c->function->inline_static_name = id;
+        c->function->inline_static_loc = loc;
+    }
     Symbol *s = NULL;
     if (specs.has_alignas && (is_typedef || t->kind == TY_FUNC || (specs.flags & S_REGISTER)))
         error(c, loc, "_Alignas cannot be used with a typedef, function, or register declaration");
     unsigned alignment = requested_alignment(c, specs, t, loc);
     if ((specs.flags & S_INLINE) && (is_typedef || t->kind != TY_FUNC))
         error(c, loc, "inline applies to a function declaration");
-    if (t->kind == TY_VOID && !is_typedef)
+    if (t->kind == TY_VOID && !is_typedef && !(specs.flags & S_EXTERN))
         error(c, loc, "object '%s' cannot have void type", id);
     if (tls && (is_typedef || t->kind == TY_FUNC ||
         (!file_scope && !(specs.flags & (S_STATIC | S_EXTERN))) ||
@@ -2605,7 +3106,8 @@ Node *declare(Context *c, Specs specs, Decl *d, Node *init, Loc loc)
         t = save_array_sizes(c, t, &evaluations, loc);
     if (is_typedef || local) {
         Symbol *prior = find_in(c->scope, id);
-        if (prior && !(is_typedef && prior->is_typedef && !modified && compatible(prior->type, t, true)))
+        if (prior && !(is_typedef && prior->is_typedef && !modified &&
+                       !variably_modified(prior->type) && identical_type(prior->type, t, true)))
             error(c, loc, "redeclaration of '%s'", id);
         s = symbol(c, id, t, loc);
         s->alignment = alignment;
@@ -2625,9 +3127,6 @@ Node *declare(Context *c, Specs specs, Decl *d, Node *init, Loc loc)
                 PUSH(c, c->function->locals, s);
             }
         }
-    } else if (!file_scope && t->kind == TY_FUNC && (specs.flags & S_AUTO)) {
-        error(c, loc, "invalid storage class for function '%s'", id);
-        s = global(c, id, t, specs.flags, alignment, loc);
     } else {
         s = global(c, id, t, specs.flags, alignment, loc);
         if (t->kind == TY_FUNC)
@@ -2640,6 +3139,11 @@ Node *declare(Context *c, Specs specs, Decl *d, Node *init, Loc loc)
     n->symbol = s;
     if (modified && local && c->function)
         n->flags |= DECL_VARIABLY_MODIFIED;
+    if (!file_scope && !is_typedef && !local)
+        n->flags |= DECL_BLOCK_LINKAGE;
+    if (file_scope && !is_typedef && t->kind != TY_FUNC &&
+        !(specs.flags & S_EXTERN) && s->internal && !s->type->complete)
+        n->flags |= DECL_INCOMPLETE_INTERNAL;
     n->list = evaluations;
     if (init)
         set_initializer(c, n, init);
@@ -2648,8 +3152,13 @@ Node *declare(Context *c, Specs specs, Decl *d, Node *init, Loc loc)
 
 static bool string_initializer(Type *t, Node *n)
 {
-    return t->kind == TY_ARRAY && n->kind == N_SYMBOL && n->symbol->bytes &&
-           t->base->kind == TY_INT && t->base->size == n->type->base->size;
+    if (t->kind != TY_ARRAY || n->kind != N_SYMBOL || !n->symbol->bytes ||
+        t->base->kind != TY_INT)
+        return false;
+    Type *element = n->type->base;
+    if (element->plain_char)
+        return t->base->rank == 1 && !t->base->enumeration;
+    return compatible(t->base, element, false);
 }
 
 static Type *subobject(Type *t, size_t index)
@@ -2663,6 +3172,11 @@ static size_t elements(Type *t)
         return t->complete ? t->length : SIZE_MAX;
     if (t->kind == TY_UNION)
         return t->members.len ? 1 : 0;
+    if (t->kind == TY_STRUCT && t->members.len) {
+        Type *last = t->members.data[t->members.len - 1].type;
+        if (last->kind == TY_ARRAY && !last->complete)
+            return t->members.len - 1;
+    }
     return t->members.len;
 }
 
@@ -2745,7 +3259,9 @@ static Node *nested_initializer(Context *c, Type *t, Node *previous, Loc loc)
             if (value)
                 init_slot(c, init, i, loc)->left = integer(c, loc, value, t->base);
         }
-    } else if (t->kind != TY_STRUCT && t->kind != TY_UNION) {
+    } else if (t->kind == TY_STRUCT || t->kind == TY_UNION) {
+        init->left = previous;
+    } else {
         error(c, loc, "nested designator cannot override this initializer");
     }
     return init;
@@ -2754,8 +3270,12 @@ static Node *nested_initializer(Context *c, Type *t, Node *previous, Loc loc)
 static void designate_element(Context *c, Type *t, Node *list, size_t index, Node *next,
                               Node *value, Loc loc, InitPositions *continuation)
 {
-    if (t->kind == TY_UNION && list->list.len && list->list.data[0]->integer != index)
+    if (t->kind == TY_UNION && list->list.len && list->list.data[0]->integer != index) {
+        Node *old = list->list.data[0];
+        if (c->checking_static_initializer && old->left)
+            validate_static_initializer(c, subobject(t, old->integer), old->left);
         list->list.len = 0;
+    }
     Node *slot = init_slot(c, list, index, loc);
     Type *child = subobject(t, index);
     if (next) {
@@ -2779,6 +3299,8 @@ static void designate_element(Context *c, Type *t, Node *list, size_t index, Nod
         if (continuation)
             PUSH(c, *continuation, ((InitPosition){child, slot->left, first + 1}));
     } else {
+        if (c->checking_static_initializer && slot->left)
+            validate_static_initializer(c, child, slot->left);
         slot->left = initializer(c, &child, value);
     }
 }
@@ -2795,11 +3317,16 @@ static size_t designate(Context *c, Type *t, Node *list, Node *selector, Node *v
             error(c, selector->loc, "unknown member designator '%s'", selector->name);
             return 0;
         }
+        if (t->kind == TY_STRUCT && index >= elements(t)) {
+            error(c, selector->loc, "flexible array member cannot be initialized");
+            return 0;
+        }
         if (anonymous)
             next = selector;
     } else {
         uint64_t n;
-        if (t->kind != TY_ARRAY || !constant_int(c, selector->left, &n) ||
+        if (t->kind != TY_ARRAY || !integer_constant_operands(c, selector->left) ||
+            !constant_int(c, selector->left, &n) ||
             (int64_t)n < 0 || n >= elements(t) || n >= UINT_MAX) {
             error(c, selector->loc, "invalid array designator");
             return 0;
@@ -2810,7 +3337,7 @@ static size_t designate(Context *c, Type *t, Node *list, Node *selector, Node *v
     return index;
 }
 
-static Node *aggregate_init(Context *, Type **, Nodes, size_t *, bool, Loc);
+static Node *aggregate_init(Context *, Type **, Nodes, size_t *, bool, Node *, Loc);
 
 static bool positional_initializer(Context *c, Type *t, Node *result, size_t *index,
                                    size_t limit, Nodes entries, size_t *cursor)
@@ -2820,10 +3347,20 @@ static bool positional_initializer(Context *c, Type *t, Node *result, size_t *in
         return false;
     Node *item = entries.data[*cursor];
     Type *child = subobject(t, *index);
+    if (t->kind == TY_UNION && result->list.len && result->list.data[0]->integer != *index) {
+        Node *old = result->list.data[0];
+        if (c->checking_static_initializer && old->left)
+            validate_static_initializer(c, subobject(t, old->integer), old->left);
+        result->list.len = 0;
+    }
+    Node *slot = init_slot(c, result, (*index)++, item->loc);
+    if (c->checking_static_initializer && slot->left)
+        validate_static_initializer(c, child, slot->left);
     Node *value;
     if (elides_initializer_braces(child, item)) {
         size_t previous = *cursor;
-        value = aggregate_init(c, &child, entries, cursor, false, item->loc);
+        Node *existing = nested_initializer(c, child, slot->left, item->loc);
+        value = aggregate_init(c, &child, entries, cursor, false, existing, item->loc);
         if (*cursor == previous) {
             error(c, item->loc, "cannot initialize an empty aggregate without braces");
             return false;
@@ -2832,7 +3369,7 @@ static bool positional_initializer(Context *c, Type *t, Node *result, size_t *in
         (*cursor)++;
         value = initializer(c, &child, item);
     }
-    init_slot(c, result, (*index)++, item->loc)->left = value;
+    slot->left = value;
     return true;
 }
 
@@ -2855,10 +3392,12 @@ static Type *complete_array_initializer(Context *c, Type *t, Node *init)
 }
 
 static Node *aggregate_init(Context *c, Type **destination, Nodes entries, size_t *cursor,
-                            bool explicit_braces, Loc loc)
+                            bool explicit_braces, Node *existing, Loc loc)
 {
     Type *t = *destination;
-    Node *result = node(c, N_INIT, loc, NULL, NULL);
+    Node *result = existing ? existing : node(c, N_INIT, loc, NULL, NULL);
+    if (explicit_braces)
+        result->flags |= INIT_EXPLICIT;
     size_t index = 0, limit = elements(t);
     if (t->kind == TY_UNION && limit) {
         index = next_initializable(t, 0, t->members.len);
@@ -2908,53 +3447,76 @@ static Node *initializer(Context *c, Type **destination, Node *init)
     }
     if (!aggregate(t)) {
         if (init->list.len != 1 || init->list.data[0]->kind == N_DESIGNATE) {
-            if (!init->list.len && c->dialect.standard >= C23 && scalar(t))
-                return convert(c, integer(c, init->loc, 0, type_int(c, 3, false)), t, init->loc);
             error(c, init->loc, "scalar initializer requires one element");
             return init;
         }
         return initializer(c, destination, init->list.data[0]);
     }
     size_t start = 0;
-    return aggregate_init(c, destination, init->list, &start, true, init->loc);
+    return aggregate_init(c, destination, init->list, &start, true, NULL, init->loc);
 }
 
 void set_initializer(Context *c, Node *declaration, Node *init)
 {
     Symbol *s = declaration->symbol;
+    if (declaration->flags & DECL_BLOCK_LINKAGE) {
+        error(c, init->loc, "block-scope declaration with linkage cannot have an initializer");
+        return;
+    }
+    if (s->type->kind == TY_VOID && !s->is_typedef) {
+        error(c, init->loc, "object '%s' cannot have void type", s->name);
+        return;
+    }
     if (s->is_typedef || s->type->kind == TY_FUNC || (!s->local && s->init)) {
         error(c, init->loc, "invalid or duplicate initializer for '%s'", s->name);
         return;
     }
     if (s->type->variable_size) {
-        if (init->kind != N_INIT || init->list.len) {
-            error(c, init->loc, "variable-sized object requires an empty initializer");
-            return;
-        }
-        if (c->dialect.standard < C23) {
-            error(c, init->loc, "variable length array initializer requires C23");
-            return;
-        }
-        s->init = init;
-        s->defined = true;
+        error(c, init->loc, "variable-sized object may not be initialized");
         return;
     }
+    bool prior_check = c->checking_static_initializer;
+    c->checking_static_initializer = !s->local;
     s->init = initializer(c, &s->type, init);
+    c->checking_static_initializer = prior_check;
     if (!s->type->complete)
         error(c, init->loc, "cannot determine initializer size");
     s->defined = true;
 }
 
-Node *compound_literal(Context *c, Type *t, Nodes entries, Loc loc)
+void finish_declaration(Context *c, Node *declaration)
 {
+    if (declaration->flags & DECL_INCOMPLETE_INTERNAL)
+        error(c, declaration->loc, "internal tentative definition has incomplete type");
+    Symbol *s = declaration->symbol;
+    if (s && s->owner && !s->is_typedef && !s->type->complete)
+        error(c, declaration->loc, "object '%s' has incomplete type", s->name);
+}
+
+Node *compound_literal(Context *c, Type *t, unsigned alignment, Nodes entries, Loc loc)
+{
+    if (t->kind == TY_VOID || t->kind == TY_FUNC ||
+        (!t->complete && t->kind != TY_ARRAY)) {
+        error(c, loc, "compound literal requires an object type or array of unknown size");
+        return integer(c, loc, 0, type_int(c, 3, false));
+    }
     if (t->variable_size) {
         error(c, loc, "compound literal cannot have variable length type");
         return integer(c, loc, 0, type_int(c, 3, false));
     }
+    Nodes evaluations = {0};
+    if (c->function)
+        t = save_array_sizes(c, t, &evaluations, loc);
     Node *raw = node(c, N_INIT, loc, NULL, NULL);
     raw->list = entries;
+    bool prior_check = c->checking_static_initializer;
+    c->checking_static_initializer = c->function == NULL;
     Node *init = initializer(c, &t, raw);
+    c->checking_static_initializer = prior_check;
+    if (alignment && alignment < t->align)
+        error(c, loc, "_Alignas cannot reduce the natural alignment of a compound literal");
     Symbol *s = symbol(c, format(c, ".Lliteral%u", c->unique++), t, loc);
+    s->alignment = alignment;
     s->internal = s->defined = true;
     s->local = c->function != NULL;
     s->owner = c->function;
@@ -2966,6 +3528,7 @@ Node *compound_literal(Context *c, Type *t, Nodes entries, Loc loc)
     Node *n = node(c, N_COMPOUND, loc, NULL, NULL);
     n->symbol = s;
     n->type = t;
+    n->list = evaluations;
     return n;
 }
 
@@ -2982,6 +3545,8 @@ Node *generic_selection(Context *c, Node *control, Nodes entries, Loc loc)
             fallback = entry->left;
             continue;
         }
+        if (!object_type(entry->type) || !entry->type->complete || variably_modified(entry->type))
+            error(c, entry->loc, "generic association requires a complete non-variably-modified object type");
         for (size_t j = 0; j < i; j++)
             if (entries.data[j]->type && compatible(entry->type, entries.data[j]->type, true))
                 error(c, entry->loc, "duplicate compatible generic association");
@@ -2994,24 +3559,65 @@ Node *generic_selection(Context *c, Node *control, Nodes entries, Loc loc)
     return integer(c, loc, 0, type_int(c, 3, false));
 }
 
+
+static void check_main_signature(Context *c, const char *name, Type *t, Loc loc)
+{
+    if (c->freestanding || !equal(name, "main") || t->kind != TY_FUNC)
+        return;
+    Type *result = unqualified_type(c, t->base);
+    bool valid_result = result->kind == TY_INT && result->rank == 3 && !result->uns;
+    bool valid_params = t->members.len == 0;
+    if (!valid_params && !t->variadic && t->members.len == 2) {
+        Type *first = unqualified_type(c, t->members.data[0].type);
+        Type *second = unqualified_type(c, t->members.data[1].type);
+        valid_params = first->kind == TY_INT && first->rank == 3 && !first->uns &&
+                       second->kind == TY_PTR && second->base->kind == TY_PTR;
+        if (valid_params) {
+            Type *character = unqualified_type(c, second->base->base);
+            valid_params = character->kind == TY_INT && character->rank == 1 &&
+                           character->plain_char;
+        }
+    }
+    if (!valid_result || !valid_params)
+        error(c, loc, "main in a hosted environment must be defined as "
+                      "int main(void) or int main(int, char **)");
+}
+
 Node *begin_function(Context *c, Specs specs, Decl *d, Loc loc)
 {
-    Type *t = declaration_type(c, specs, d, loc);
+    Decl *function = NULL;
+    for (Decl *part = d; part; part = part->inner)
+        if (part->kind == D_FUNCTION)
+            function = part;
+    Type *t = declarator_type(c, specs, d, loc, false, function);
     apply_noreturn(c, t, &specs, false, loc);
     const char *name = decl_name(d)->name;
+    check_main_specifiers(c, name, t, specs, loc);
+    check_main_signature(c, name, t, loc);
+    bool old_style = function && function->old_style;
+    bool identifier_definition = function && t->kind == TY_FUNC && !t->prototype;
+    Symbol *prior = find_in(c->scope, name);
+    if (identifier_definition && prior && prior->type->kind == TY_FUNC && prior->type->prototype)
+        check_old_prototype(c, name, t, prior->type, loc);
     if (specs.has_alignas)
         error(c, loc, "_Alignas cannot be used with a function definition");
-    if (t->kind != TY_FUNC || (specs.flags & (S_TYPEDEF | S_THREAD))) {
+    if (t->kind == TY_FUNC && t->base->kind != TY_VOID && !t->base->complete)
+        error(c, loc, "function definition requires a complete return type");
+    if (!function || t->kind != TY_FUNC || (specs.flags & (S_TYPEDEF | S_THREAD | S_AUTO | S_REGISTER))) {
         error(c, loc, "invalid function definition");
         t = type(c, TY_FUNC, 0, 1);
         t->base = type_int(c, 3, false);
     }
     Symbol *s = global(c, name, t, specs.flags, 0, loc);
     declare_inline(s, specs.flags, true);
+    if (identifier_definition)
+        s->old_definition = t;
     if (s->defined)
         error(c, loc, "redefinition of function '%s'", name);
     s->inline_definition = !s->internal && (specs.flags & S_INLINE);
-    s->type = t;
+    s->discardable_inline = s->internal && (specs.flags & S_INLINE);
+    if (!identifier_definition || !s->type->prototype)
+        s->type = t;
     declare_noreturn(s, specs.noreturn_specifier);
     s->defined = true;
     c->function = s;
@@ -3021,6 +3627,10 @@ Node *begin_function(Context *c, Specs specs, Decl *d, Loc loc)
     } else {
         enter_scope(c);
     }
+    if (find_in(c->scope, "__func__"))
+        error(c, loc, "redeclaration of '__func__'");
+    s->function_name = symbol(c, "__func__", NULL, loc);
+    PUSH(c, c->scope->names, s->function_name);
     Symbols bounds = c->scope->bound_locals;
     for (size_t i = 0; i < bounds.len; i++) {
         bounds.data[i]->owner = s;
@@ -3033,15 +3643,31 @@ Node *begin_function(Context *c, Specs specs, Decl *d, Loc loc)
             error(c, loc, "missing parameter name");
             continue;
         }
+        if (!m.type->complete || m.type->kind == TY_VOID)
+            error(c, param->loc, "parameter '%s' has incomplete type", param->name);
         param->local = true;
         param->owner = s;
         PUSH(c, s->locals, param);
-        PUSH(c, s->params, param);
+        Type *incoming_type = old_style ? old_parameter_type(c, m.type) : m.type;
+        if (old_style && !compatible(incoming_type, unqualified_type(c, m.type), false)) {
+            Symbol *incoming = frame_local(c, s, format(c, ".Lparameter%u", c->unique++), incoming_type, loc);
+            PUSH(c, s->params, incoming);
+            Node *left = node(c, N_SYMBOL, loc, NULL, NULL);
+            left->symbol = param; left->type = param->type;
+            Node *right = node(c, N_SYMBOL, loc, NULL, NULL);
+            right->symbol = incoming; right->type = incoming_type;
+            Node *initialization = node(c, N_ASSIGN, loc, left, convert(c, right, m.type, loc));
+            initialization->type = unqualified_type(c, m.type);
+            PUSH(c, s->parameter_bounds, initialization);
+        } else {
+            PUSH(c, s->params, param);
+        }
     }
     for (size_t i = 0; i < t->members.len; i++) {
         Member m = t->members.data[i];
         Type *shape = m.parameter_array ? m.parameter_array : m.type;
-        for (Type *part = shape; part->kind == TY_PTR || part->kind == TY_ARRAY; part = part->base)
+        for (Type *part = shape; part->kind == TY_PTR || part->kind == TY_ARRAY ||
+                                  part->kind == TY_FUNC; part = part->base)
             if (part->array_star)
                 error(c, loc, "[*] is not permitted in a function definition");
         if (!c->failed) {
@@ -3050,7 +3676,7 @@ Node *begin_function(Context *c, Specs specs, Decl *d, Loc loc)
                 continue;
             if (m.parameter_array) {
                 Type *adjusted = pointer(c, evaluated->base);
-                adjusted->qualifiers = m.type->qualifiers;
+                set_qualifiers(adjusted, m.type->qualifiers);
                 m.parameter->type = adjusted;
             } else {
                 m.parameter->type = evaluated;
@@ -3072,18 +3698,81 @@ void end_function(Context *c, Node *body)
     c->function = NULL;
 }
 
+static void mark_reachable_expression(Node *n);
+
+static void mark_reachable_function(Symbol *s)
+{
+    if (s->linkage)
+        s = s->linkage;
+    if (s->reachable)
+        return;
+    s->reachable = true;
+    for (size_t i = 0; i < s->parameter_bounds.len; i++)
+        mark_reachable_expression(s->parameter_bounds.data[i]);
+    mark_reachable_expression(s->body);
+}
+
+static void mark_reachable_expression(Node *n)
+{
+    if (!n)
+        return;
+    if (n->kind == N_SYMBOL && n->symbol->type->kind == TY_FUNC)
+        mark_reachable_function(n->symbol);
+    if ((n->kind == N_DECL || n->kind == N_COMPOUND) && n->symbol)
+        mark_reachable_expression(n->symbol->init);
+    mark_reachable_expression(n->left);
+    mark_reachable_expression(n->right);
+    mark_reachable_expression(n->third);
+    mark_reachable_expression(n->fourth);
+    for (size_t i = 0; i < n->list.len; i++)
+        mark_reachable_expression(n->list.data[i]);
+}
+
+static void discard_function_body(Context *c, Symbol *s)
+{
+    /* Diagnostics such as jumps into VLA scope are checked during lowering,
+       even when no out-of-line definition will be emitted. */
+    if (s->body && !c->failed) {
+        FunctionIR unused;
+        lower(c, s, &unused);
+    }
+    s->body = NULL;
+}
+
 void finish_translation_unit(Context *c)
 {
     for (size_t i = 0; i < c->globals.len; i++) {
         Symbol *s = c->globals.data[i];
+        if (s->type->kind == TY_FUNC && s->inline_declared && !s->defined &&
+            !s->internal)
+            error(c, s->loc, "inline function '%s' declared but never defined", s->name);
         if (s->owner && !s->owner->body) {
             s->body = NULL;
             s->defined = false;
         } else if (s->inline_definition && !s->iso_external) {
-            s->body = NULL;
+            if (s->inline_static_name)
+                error(c, s->inline_static_loc,
+                      "inline definition contains modifiable static or thread-local object '%s'",
+                      s->inline_static_name);
+            if (s->inline_reference_name)
+                error(c, s->inline_reference_loc,
+                      "inline definition references internal linkage identifier '%s'",
+                      s->inline_reference_name);
+            discard_function_body(c, s);
         }
     }
-
+    for (size_t i = 0; i < c->globals.len; i++) {
+        Symbol *s = c->globals.data[i];
+        if (s->type->kind != TY_FUNC)
+            mark_reachable_expression(s->init);
+        else if (!s->discardable_inline)
+            mark_reachable_function(s);
+    }
+    for (size_t i = 0; i < c->globals.len; i++) {
+        Symbol *s = c->globals.data[i];
+        if (s->discardable_inline && !s->reachable)
+            discard_function_body(c, s);
+    }
 }
 
 Node *check_return(Context *c, Node *n, Loc loc)

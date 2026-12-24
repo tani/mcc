@@ -2,7 +2,22 @@
 #define MCC_FLOAT_H
 
 #define FLT_RADIX 2
+#ifdef __MCC__
+unsigned long __mcc_get_fpcr(void);
+static inline int __mcc_flt_rounds(void)
+{
+#if defined(__aarch64__)
+    unsigned mode = (unsigned)(__mcc_get_fpcr() >> 22) & 3;
+    return mode == 0 ? 1 : mode == 1 ? 2 : mode == 2 ? 3 : 0;
+#else
+    unsigned mode = (unsigned)(__mcc_get_fpcr() >> 13) & 3;
+    return mode == 0 ? 1 : mode == 1 ? 3 : mode == 2 ? 2 : 0;
+#endif
+}
+#define FLT_ROUNDS (__mcc_flt_rounds())
+#else
 #define FLT_ROUNDS 1
+#endif
 #define FLT_EVAL_METHOD 0
 #define DECIMAL_DIG LDBL_DECIMAL_DIG
 

@@ -1,10 +1,16 @@
 # mcc
 
-mcc is a C11 compiler for x86-64 and little-endian AArch64 Linux. It emits GNU-style assembly and uses the built-in `mas` assembler and `mld` linker in the same process. Both tools also run as standalone commands. The linker uses the target's glibc.
+mcc is an ISO C11 compiler for x86-64 and little-endian AArch64 Linux. It
+emits GNU-style assembly and uses the built-in `mas` assembler and `mld`
+linker in the same process; both also run standalone. Hosted programs use the
+target's glibc for standard library functions, while mcc supplies its compiler
+runtime and startup objects.
 
 ## Build and use
 
-Build on x86-64 or AArch64 Linux with GCC, GNU Make, Bison, Flex, GNU binutils, and glibc development files. The tests also use Python 3. The Nix development shell supplies these dependencies and configures the glibc paths. Enter it with `nix develop path:.` if you use Nix.
+Build on x86-64 or AArch64 Linux with GCC, GNU Make, Bison, Flex, GNU binutils,
+glibc development files, and Python 3 for tests. The Nix development shell
+supplies these and configures glibc paths (`nix develop path:.`).
 
 ```sh
 make
@@ -13,25 +19,29 @@ printf '#include <stdio.h>\nint main(void) { puts("hello from mcc"); }\n' |
 ./hello
 ```
 
-`build/mcc` defaults to `-std=c11`. C input can come from a `.c` or `.i` file or from stdin (`-`). Use `-o FILE` to name the output.
+`build/mcc` accepts ISO C11 only: `-std=c11` is the default and
+`-std=iso9899:2011` selects the same language. `-pedantic` and
+`-pedantic-errors` are accepted for compatibility. C input comes from a `.c`
+or `.i` file or stdin (`-`); `-o FILE` names the output.
 
 | Option | Result |
 | --- | --- |
-| `-E` | Write preprocessed C to stdout by default. Use `-P` to omit line markers. |
-| `-fsyntax-only` | Check C source without producing an output file. |
+| `-E` | Preprocess to stdout by default; `-P` omits line markers. |
+| `-fsyntax-only` | Check C source without producing output. |
 | `-S` | Compile C to GNU-style assembly (`.s`). |
 | `-c` | Compile C or assemble a `.s` file into an ELF64 object (`.o`). |
+| `-ffreestanding` | Define `__STDC_HOSTED__` as zero and search only the compiler include directory. |
 | No stage option | Link C, assembly, objects, archives (`.a`), or shared libraries (`.so`) into `a.out` by default. |
 
-Executables are position-independent (PIE) by default. Use `-no-pie`, `-static`, or `-shared` to select a different output. Use `-L` and `-l` for library search paths and names, `-lm` for the math library, and `-pthread` to link pthreads. Pass linker options such as `-Wl,-rpath,/path/to/lib` through the driver.
-
-Link with `-lm` when using the classification or comparison macros in `<math.h>`.
+Executables are PIE by default; use `-no-pie`, `-static`, or `-shared` for other
+outputs. Use `-L`, `-l`, `-lm`, `-pthread`, and `-Wl,...` for linking.
 
 ### Targets and system files
 
-`mcc`, `mas`, and `mld` default to the architecture they were built for. Select `--target=x86_64-linux-gnu` or `--target=aarch64-linux-gnu` to build for either architecture. `mcc` uses the target's glibc headers. Both `mcc` and `mld` link with the target's glibc startup objects and libraries.
-
-Use `-isystem DIR` to add a system header search directory.
+`mcc`, `mas`, and `mld` default to the build architecture. Select
+`--target=x86_64-linux-gnu` or `--target=aarch64-linux-gnu` for either target.
+`mcc` uses the target's glibc headers; both `mcc` and `mld` link with its
+startup objects and libraries. `-isystem DIR` adds a system header search path.
 
 | Environment variable | Purpose |
 | --- | --- |
@@ -39,20 +49,26 @@ Use `-isystem DIR` to add a system header search directory.
 | `MCC_SYSTEM_INCLUDE` | Override the glibc header directory. |
 | `MCC_SYSTEM_LIB` | Override the glibc library and startup object directory. |
 | `MCC_STATIC_LIB` | Add a search directory for static glibc archives. |
-| `MCC_COMPILER_INCLUDE` | Override the path to mcc's bundled headers, which defaults to `include/` in the source checkout used to build it. |
+| `MCC_COMPILER_INCLUDE` | Override mcc's bundled header directory (default `include/`). |
 
-Cross-compilation parses and folds `long double` constants using the compiler host's `long double` format before encoding them for the target.
+Cross-compilation folds `long double` constants using the host's format before
+encoding them for the target.
 
-`mcc` and `mld` embed their startup objects and `libmccrt.a` for both targets. The bundled runtime supplies binary128 arithmetic and conversions, the AArch64 out-of-line atomic ABI, and the C unwinding routines used by static glibc. The linker adds these objects and glibc without looking up `libgcc` or GCC startup files. Static linking uses the `_dl_find_object` interface from glibc 2.35 or later. A dynamically linked glibc can load its configured unwinder when the program uses backtraces or thread cancellation.
+### Runtime
 
-## Assembling and linking ELF objects
+`mcc` and `mld` embed startup objects and `libmccrt.a` for both targets. The
+compiler-owned runtime supplies binary128/quad `long double` arithmetic and
+conversions, complex arithmetic, integer helpers, floating-point ABI support,
+C11 atomics including the `atomic_api` fence and flag functions, `__mcc_memcpy`
+for libc-free builds, and the C unwinding routines used by static glibc. The
+startup objects initialize hosted and freestanding programs. Other hosted C11
+library functions, including I/O, multibyte/wide conversions, `scanf`, `strtod`,
+and locale facilities, come from glibc; mcc never interposes on them.
 
-`make` builds `build/mcc`, `build/mas`, and `build/mld`. Use `make mas mld` to build just the standalone assembler and linker.
+## Assembling and linking
 
-- `mas [-o FILE] INPUT...` assembles GNU-style AArch64 or x86-64 AT&T syntax into an ELF64 relocatable object. It handles common instructions and directives emitted by mcc. Use `-` to read assembly from stdin. The default output is `a.o`.
-- `mld [--target=TARGET] [OPTIONS] INPUT...` links ELF64 objects with the target's glibc. Use `-` to read an object from stdin. The default output is `a.out`, and the default entry for an executable is `_start` from glibc's startup objects. `mld` supports `-no-pie`, `-static`, `-shared`, `-L`, `-l`, `-pthread`, `-rpath`, and `-soname`. It reads indexed GNU archives and the `INPUT`, `GROUP`, `AS_NEEDED`, and `OUTPUT_FORMAT` directives used by glibc library scripts.
-
-Use the three tools directly to see the assembly and ELF object produced along the way.
+- `mas [-o FILE] INPUT...` assembles GNU-style AArch64 or x86-64 AT&T syntax into an ELF64 object (default `a.o`; `-` reads stdin).
+- `mld [--target=TARGET] [OPTIONS] INPUT...` links ELF64 objects with the target's glibc (default `a.out`). It supports `-no-pie`, `-static`, `-shared`, `-L`, `-l`, `-pthread`, `-rpath`, and `-soname`, plus indexed GNU archives and glibc's `INPUT`, `GROUP`, `AS_NEEDED`, and `OUTPUT_FORMAT` directives.
 
 ```sh
 printf '#include <stdio.h>\nint main(void) { puts("hello from mld"); }\n' |
@@ -68,43 +84,37 @@ build/mld -o hello hello.o
 make check
 make check-extended
 make check-bootstrap
+make check-c11-regressions
+make check-strict    # requires an upstream c-testsuite checkout
+make check-gcc       # pinned GCC 16 profiles
 ```
 
-`check` exercises the driver, preprocessor, native code generation, interoperability with GCC, and the mcc–mas–mld pipeline. `check-extended` compares C11 pointer constraints and execution tests with glibc GCC. It checks required diagnostics, result types, and generated code. `check-bootstrap` builds mcc with GCC, rebuilds it twice in strict C11 mode, compares the self-hosted binaries byte for byte, and runs the tests with the final compiler. Both targets use temporary build or test directories and exit nonzero on failure.
-
-`check-strict` runs the upstream cases in strict C11 mode. Clone the suite from the repository root before running it.
-
-```sh
-git clone https://github.com/c-testsuite/c-testsuite.git c-testsuite
-make check-strict
-```
-
-The strict suite excludes cases that depend on nonstandard extensions; it currently runs 211 cases with `-std=c11 -pedantic-errors`.
-
-### GCC safety checks
-
-Run `make check-gcc` with the pinned GCC 16 from the default development shell on AArch64 Linux. Ordinary GCC builds also use the strict warning set in the Makefile and treat warnings as errors. Select individual profiles with, for example, `make check-gcc GCC_PROFILES='harden analyzer'`.
-
-| Profile | Checks |
-| --- | --- |
-| `harden` | Optimized LTO build with Fortify 3, stack protection, PIE, RELRO, immediate binding, AArch64 branch protection, and GCC control-flow hardening. Checks ELF properties before running the tests. |
-| `analyzer` | GCC `-fanalyzer` at `-O0`. Bison's generated parser keeps its uninitialized-value diagnostics visible as warnings. |
-| `undefined` | Trapping UBSan, strict bounds checks, and additional floating-point checks. A signed-overflow probe verifies that trapping is active. |
-| `address` | Native GCC build with ASan, LeakSanitizer, UBSan, and invalid pointer-pair checks. |
-| `thread` and `hwaddress` | Separate ThreadSanitizer and HWAddressSanitizer builds. |
-
-All profiles use the same native GCC and glibc toolchain. The runtime profiles run the smoke and extended tests and the strict C11 upstream suite when the checkout is present. Kernel-only instrumentation and options that require an MTE-capable host or a ShadowCallStack runtime are outside this setup.
+`check` exercises the driver, preprocessor, codegen, GCC interoperation, and
+the mcc–mas–mld pipeline. `check-extended` compares C11 constraint and execution
+cases with GCC across preprocessing, expressions, declarations, initializers,
+control flow, atomics, fenv, complex arithmetic, headers, and old-style
+functions. `check-bootstrap` builds mcc with GCC, rebuilds twice in strict C11
+mode, compares the self-hosted binaries, and reruns the suites.
+`check-c11-regressions` runs probes and matrices for constants, conversions,
+preprocessing, atomics, complex rational range, UTF-8 identifiers, include
+operands, and freestanding TLS. `check-strict` runs the upstream cases with
+`-std=c11 -pedantic-errors`. `check-gcc` runs hardening, analyzer, UBSan, ASan,
+TSan, and HWASan profiles; select with `GCC_PROFILES='harden analyzer'`.
 
 ## Source layout
 
-- [`src/cc/`](src/cc/) contains the driver, Flex scanner, preprocessor, Bison parser, type checking, intermediate representation, and assembly backends.
-- [`src/as/`](src/as/) contains the assembler and the instruction encoders for AArch64 and x86-64.
-- [`src/ld/`](src/ld/) contains the linker, ELF and archive input handling, relocations, and startup and library selection.
-- [`src/rt/`](src/rt/) contains the runtime and startup objects built into the compiler and linker.
-- [`include/`](include/) contains the compiler's bundled headers. [`tests/`](tests/) and [`c-testsuite-extended/`](c-testsuite-extended/) contain the local validation scripts and cases.
+- [`src/cc/`](src/cc/): driver, Flex scanner, preprocessor, Bison parser, type checking, IR, and assembly backends.
+- [`src/as/`](src/as/): assembler and instruction encoders for AArch64 and x86-64.
+- [`src/ld/`](src/ld/): linker, ELF/archive input, relocations, and startup/library selection.
+- [`src/rt/`](src/rt/): compiler runtime and startup objects built into the compiler and linker.
+- [`include/`](include/): bundled compiler headers; [`tests/`](tests/) and [`c-testsuite-extended/`](c-testsuite-extended/): validation scripts and cases.
 
-## Compatibility
+## Scope
 
-The implementation covers integer and floating-point expressions, pointers, declarators, aggregates, aggregate calls and returns, scalar and aggregate variadic arguments, thread-local objects, generic selections, and variable-length arrays. GNU C attributes and preprocessing extensions are unsupported.
-
-Full ISO C11 conformance is still in progress. GNU C extensions are being removed; inline assembly, OpenMP, and OpenACC are outside the project scope. The [extension inventory](docs/extensions.md) tracks remaining compatibility code and limitations.
+mcc targets ISO C11, hosted and freestanding, on x86-64 and little-endian
+AArch64 Linux. GNU extensions, non-C11 dialect modes, inline assembly, and
+OpenMP/OpenACC are out of scope. Behavior C11 leaves to the C library or
+platform, such as glibc stream buffering, locale data, and file positioning, is
+not mcc's subject. See [C11 conformance](docs/c11-conformance.md) for test
+evidence and gaps, and [implementation-defined behavior](docs/c11-implementation-defined.md)
+for compiler/startup choices.
